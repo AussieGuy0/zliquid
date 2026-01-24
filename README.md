@@ -9,7 +9,7 @@ Add zliquid to your `build.zig.zon` dependencies:
 ```zig
 .dependencies = .{
     .zliquid = .{
-        .url = "https://github.com/yourusername/zliquid/archive/<commit-hash>.tar.gz",
+        .url = "git+https://github.com/AussieGuy0/zliquid",
         .hash = "<hash>",
     },
 },
