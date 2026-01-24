@@ -1,0 +1,365 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Value = @import("value.zig").Value;
+const Expression = @import("ast.zig").Expression;
+const VariablePath = @import("ast.zig").VariablePath;
+const Lookup = @import("ast.zig").Lookup;
+const Condition = @import("ast.zig").Condition;
+
+/// Runtime context for template rendering
+/// Manages variable scopes and provides variable lookup
+pub const Context = struct {
+    allocator: Allocator,
+    scopes: std.ArrayListUnmanaged(std.StringHashMap(Value)),
+
+    pub fn init(allocator: Allocator) !Context {
+        var scopes = std.ArrayListUnmanaged(std.StringHashMap(Value)){};
+        // Start with one scope
+        const initial_scope = std.StringHashMap(Value).init(allocator);
+        try scopes.append(allocator, initial_scope);
+
+        return .{
+            .allocator = allocator,
+            .scopes = scopes,
+        };
+    }
+
+    pub fn deinit(self: *Context) void {
+        for (self.scopes.items) |*scope| {
+            var it = scope.keyIterator();
+            while (it.next()) |key| {
+                const value = scope.get(key.*).?;
+                self.allocator.free(key.*);
+                var val = value;
+                val.deinit(self.allocator);
+            }
+            scope.deinit();
+        }
+        self.scopes.deinit(self.allocator);
+    }
+
+    /// Push a new scope onto the stack
+    pub fn push(self: *Context) !void {
+        const new_scope = std.StringHashMap(Value).init(self.allocator);
+        try self.scopes.append(self.allocator, new_scope);
+    }
+
+    /// Pop the top scope from the stack
+    pub fn pop(self: *Context) void {
+        if (self.scopes.items.len > 1) { // Keep at least one scope
+            const idx = self.scopes.items.len - 1;
+            var scope = self.scopes.items[idx];
+            var it = scope.keyIterator();
+            while (it.next()) |key| {
+                const value = scope.get(key.*).?;
+                self.allocator.free(key.*);
+                var val = value;
+                val.deinit(self.allocator);
+            }
+            scope.deinit();
+            _ = self.scopes.swapRemove(idx);
+        }
+    }
+
+    /// Set a variable in the current scope
+    pub fn set(self: *Context, key: []const u8, value: Value) !void {
+        const current_scope = &self.scopes.items[self.scopes.items.len - 1];
+
+        // If key already exists, free old value
+        if (current_scope.fetchRemove(key)) |kv| {
+            self.allocator.free(kv.key);
+            var old_val = kv.value;
+            old_val.deinit(self.allocator);
+        }
+
+        const key_copy = try self.allocator.dupe(u8, key);
+        try current_scope.put(key_copy, value);
+    }
+
+    /// Get a variable from the scope stack (searches from top to bottom)
+    pub fn get(self: *const Context, key: []const u8) ?Value {
+        var i = self.scopes.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.scopes.items[i].get(key)) |value| {
+                return value;
+            }
+        }
+        return null;
+    }
+
+    /// Evaluate an expression to a value
+    pub fn evaluate(self: *const Context, expr: Expression) !Value {
+        switch (expr) {
+            .literal => |v| {
+                // Clone the literal value
+                return try v.clone(self.allocator);
+            },
+            .variable => |var_path| {
+                return try self.evaluateVariable(var_path);
+            },
+            .range => |r| {
+                // Evaluate range to an array of numbers
+                const start_val = try self.evaluate(r.start.*);
+                const end_val = try self.evaluate(r.end.*);
+
+                const start_num = try start_val.toNumber();
+                const end_num = try end_val.toNumber();
+
+                const start_int = @as(i64, @intFromFloat(start_num));
+                const end_int = @as(i64, @intFromFloat(end_num));
+
+                const len = if (end_int >= start_int)
+                    @as(usize, @intCast(end_int - start_int + 1))
+                else
+                    0;
+
+                var values = try self.allocator.alloc(Value, len);
+                var idx: usize = 0;
+                var current = start_int;
+                while (current <= end_int) : (current += 1) {
+                    values[idx] = Value{ .number = @as(f64, @floatFromInt(current)) };
+                    idx += 1;
+                }
+
+                return Value{ .array = values };
+            },
+        }
+    }
+
+    /// Evaluate a variable path with lookups
+    fn evaluateVariable(self: *const Context, var_path: VariablePath) !Value {
+        // Get the base variable
+        var current = self.get(var_path.name) orelse {
+            // Variable not found - return nil
+            return Value{ .nil = {} };
+        };
+
+        // Apply lookups
+        for (var_path.lookups) |lookup| {
+            current = try self.applyLookup(current, lookup);
+        }
+
+        return current;
+    }
+
+    /// Apply a single lookup (property or index) to a value
+    fn applyLookup(self: *const Context, value: Value, lookup: Lookup) Allocator.Error!Value {
+        switch (lookup) {
+            .property => |prop_name| {
+                // Property access: value.property
+                switch (value) {
+                    .object => |obj| {
+                        if (obj.get(prop_name)) |prop_value| {
+                            return try prop_value.clone(self.allocator);
+                        }
+                        return Value{ .nil = {} };
+                    },
+                    // Special properties for arrays
+                    .array => |arr| {
+                        if (std.mem.eql(u8, prop_name, "size") or std.mem.eql(u8, prop_name, "length")) {
+                            return Value{ .number = @as(f64, @floatFromInt(arr.len)) };
+                        }
+                        if (std.mem.eql(u8, prop_name, "first") and arr.len > 0) {
+                            return try arr[0].clone(self.allocator);
+                        }
+                        if (std.mem.eql(u8, prop_name, "last") and arr.len > 0) {
+                            return try arr[arr.len - 1].clone(self.allocator);
+                        }
+                        return Value{ .nil = {} };
+                    },
+                    // Special properties for strings
+                    .string => |s| {
+                        if (std.mem.eql(u8, prop_name, "size") or std.mem.eql(u8, prop_name, "length")) {
+                            return Value{ .number = @as(f64, @floatFromInt(s.len)) };
+                        }
+                        return Value{ .nil = {} };
+                    },
+                    else => return Value{ .nil = {} },
+                }
+            },
+            .index => |idx_expr| {
+                // Index access: value[index]
+                const idx_value = try self.evaluate(idx_expr.*);
+                const idx_num = try idx_value.toNumber();
+                const idx = @as(usize, @intFromFloat(idx_num));
+
+                switch (value) {
+                    .array => |arr| {
+                        if (idx < arr.len) {
+                            return try arr[idx].clone(self.allocator);
+                        }
+                        return Value{ .nil = {} };
+                    },
+                    .object => |obj| {
+                        // Try to use index as string key
+                        const idx_str = try idx_value.toString(self.allocator);
+                        defer self.allocator.free(idx_str);
+                        if (obj.get(idx_str)) |val| {
+                            return try val.clone(self.allocator);
+                        }
+                        return Value{ .nil = {} };
+                    },
+                    else => return Value{ .nil = {} },
+                }
+            },
+        }
+    }
+
+    /// Evaluate a condition to a boolean
+    pub fn evaluateCondition(self: *const Context, condition: Condition) !bool {
+        // Evaluate left expression
+        const left_value = try self.evaluate(condition.left);
+
+        // If no operator, just check truthiness
+        if (condition.operator == null) {
+            return left_value.isTruthy();
+        }
+
+        // Evaluate right expression
+        const right_value = try self.evaluate(condition.right.?);
+
+        // Compare based on operator
+        const result = blk: {
+            if (std.mem.eql(u8, condition.operator.?, "==")) {
+                break :blk left_value.equals(right_value);
+            } else if (std.mem.eql(u8, condition.operator.?, "!=") or std.mem.eql(u8, condition.operator.?, "<>")) {
+                break :blk !left_value.equals(right_value);
+            } else if (std.mem.eql(u8, condition.operator.?, "<")) {
+                const left_num = try left_value.toNumber();
+                const right_num = try right_value.toNumber();
+                break :blk left_num < right_num;
+            } else if (std.mem.eql(u8, condition.operator.?, ">")) {
+                const left_num = try left_value.toNumber();
+                const right_num = try right_value.toNumber();
+                break :blk left_num > right_num;
+            } else if (std.mem.eql(u8, condition.operator.?, "<=")) {
+                const left_num = try left_value.toNumber();
+                const right_num = try right_value.toNumber();
+                break :blk left_num <= right_num;
+            } else if (std.mem.eql(u8, condition.operator.?, ">=")) {
+                const left_num = try left_value.toNumber();
+                const right_num = try right_value.toNumber();
+                break :blk left_num >= right_num;
+            } else if (std.mem.eql(u8, condition.operator.?, "contains")) {
+                // String contains check
+                const left_str = try left_value.toString(self.allocator);
+                defer self.allocator.free(left_str);
+                const right_str = try right_value.toString(self.allocator);
+                defer self.allocator.free(right_str);
+                break :blk std.mem.indexOf(u8, left_str, right_str) != null;
+            } else {
+                // Unknown operator
+                break :blk false;
+            }
+        };
+
+        // Handle and/or chains
+        if (condition.next) |next_cond| {
+            const next_result = try self.evaluateCondition(next_cond.*);
+            if (condition.is_or) {
+                return result or next_result;
+            } else {
+                return result and next_result;
+            }
+        }
+
+        return result;
+    }
+};
+
+// Tests
+const testing = std.testing;
+
+test "Context - set and get" {
+    var ctx = try Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    try ctx.set("name", Value{ .string = try testing.allocator.dupe(u8, "Alice") });
+
+    const value = ctx.get("name");
+    try testing.expect(value != null);
+    try testing.expect(value.? == .string);
+    try testing.expectEqualStrings("Alice", value.?.string);
+}
+
+test "Context - scope stack" {
+    var ctx = try Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    try ctx.set("x", Value{ .number = 1 });
+
+    try ctx.push();
+    try ctx.set("y", Value{ .number = 2 });
+
+    // Both variables visible in inner scope
+    try testing.expectEqual(@as(f64, 1), ctx.get("x").?.number);
+    try testing.expectEqual(@as(f64, 2), ctx.get("y").?.number);
+
+    ctx.pop();
+
+    // Only x visible after popping inner scope
+    try testing.expectEqual(@as(f64, 1), ctx.get("x").?.number);
+    try testing.expect(ctx.get("y") == null);
+}
+
+test "Context - evaluate literal" {
+    var ctx = try Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    const expr = Expression{ .literal = Value{ .number = 42 } };
+    var result = try ctx.evaluate(expr);
+    defer result.deinit(testing.allocator);
+
+    try testing.expectEqual(@as(f64, 42), result.number);
+}
+
+test "Context - evaluate variable" {
+    var ctx = try Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    try ctx.set("age", Value{ .number = 25 });
+
+    const name_str = try testing.allocator.dupe(u8, "age");
+    const var_path = VariablePath{
+        .name = name_str,
+        .lookups = &[_]Lookup{},
+    };
+    const expr = Expression{ .variable = var_path };
+    var result = try ctx.evaluate(expr);
+    defer {
+        result.deinit(testing.allocator);
+        testing.allocator.free(name_str);
+    }
+
+    try testing.expectEqual(@as(f64, 25), result.number);
+}
+
+test "Context - evaluate range" {
+    var ctx = try Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    const start = try testing.allocator.create(Expression);
+    start.* = Expression{ .literal = Value{ .number = 1 } };
+    const end = try testing.allocator.create(Expression);
+    end.* = Expression{ .literal = Value{ .number = 5 } };
+
+    const expr = Expression{
+        .range = .{
+            .start = start,
+            .end = end,
+        },
+    };
+
+    var result = try ctx.evaluate(expr);
+    defer {
+        result.deinit(testing.allocator);
+        testing.allocator.destroy(start);
+        testing.allocator.destroy(end);
+    }
+
+    try testing.expect(result == .array);
+    try testing.expectEqual(@as(usize, 5), result.array.len);
+    try testing.expectEqual(@as(f64, 1), result.array[0].number);
+    try testing.expectEqual(@as(f64, 5), result.array[4].number);
+}

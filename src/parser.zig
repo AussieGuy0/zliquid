@@ -1,0 +1,374 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Lexer = @import("lexer.zig").Lexer;
+const LexerToken = @import("lexer.zig").LexerToken;
+const LexerTokenType = @import("lexer.zig").LexerTokenType;
+const ast = @import("ast.zig");
+const Expression = ast.Expression;
+const VariablePath = ast.VariablePath;
+const Lookup = ast.Lookup;
+const Range = ast.Range;
+const Condition = ast.Condition;
+const Filter = ast.Filter;
+const Value = @import("value.zig").Value;
+
+pub const ParserError = error{
+    UnexpectedToken,
+    UnexpectedEndOfString,
+    InvalidExpression,
+    InvalidNumber,
+    OutOfMemory,
+};
+
+/// Recursive descent parser for Liquid expressions
+pub const Parser = struct {
+    tokens: []const LexerToken,
+    pos: usize,
+    allocator: Allocator,
+
+    pub fn init(allocator: Allocator, tokens: []const LexerToken) Parser {
+        return .{
+            .tokens = tokens,
+            .pos = 0,
+            .allocator = allocator,
+        };
+    }
+
+    /// Parse an expression
+    pub fn parseExpression(self: *Parser) ParserError!Expression {
+        if (self.pos >= self.tokens.len) {
+            return ParserError.UnexpectedEndOfString;
+        }
+
+        const token = self.tokens[self.pos];
+
+        switch (token.type) {
+            // Variable: user or user.name or user[0]
+            // OR boolean/nil literals: true, false, nil
+            .identifier => {
+                // Check for boolean and nil keywords
+                if (std.mem.eql(u8, token.value, "true")) {
+                    self.pos += 1;
+                    return Expression{ .literal = Value{ .bool = true } };
+                } else if (std.mem.eql(u8, token.value, "false")) {
+                    self.pos += 1;
+                    return Expression{ .literal = Value{ .bool = false } };
+                } else if (std.mem.eql(u8, token.value, "nil") or std.mem.eql(u8, token.value, "null")) {
+                    self.pos += 1;
+                    return Expression{ .literal = Value{ .nil = {} } };
+                }
+                return try self.parseVariable();
+            },
+            // String literal: "hello"
+            .string => {
+                self.pos += 1;
+                const str = try self.allocator.dupe(u8, token.value);
+                return Expression{ .literal = Value{ .string = str } };
+            },
+            // Number literal: 42 or 3.14
+            .number => {
+                self.pos += 1;
+                const num = std.fmt.parseFloat(f64, token.value) catch {
+                    return ParserError.InvalidNumber;
+                };
+                return Expression{ .literal = Value{ .number = num } };
+            },
+            // Range: (1..5)
+            .open_round => {
+                return try self.parseRange();
+            },
+            else => {
+                return ParserError.InvalidExpression;
+            },
+        }
+    }
+
+    /// Parse a variable with property access: user.name[0]
+    fn parseVariable(self: *Parser) ParserError!Expression {
+        const name_token = self.tokens[self.pos];
+        self.pos += 1;
+
+        const name = try self.allocator.dupe(u8, name_token.value);
+        const lookups = try self.parseVariableLookups();
+
+        return Expression{
+            .variable = VariablePath{
+                .name = name,
+                .lookups = lookups,
+            },
+        };
+    }
+
+    /// Parse variable lookups like .name or [0]
+    fn parseVariableLookups(self: *Parser) ParserError![]Lookup {
+        var lookups = std.ArrayListUnmanaged(Lookup){};
+
+        while (self.pos < self.tokens.len) {
+            const token = self.tokens[self.pos];
+
+            if (token.type == .dot) {
+                // Property access: .name
+                self.pos += 1;
+                if (self.pos >= self.tokens.len or self.tokens[self.pos].type != .identifier) {
+                    return ParserError.UnexpectedToken;
+                }
+                const prop_name = try self.allocator.dupe(u8, self.tokens[self.pos].value);
+                self.pos += 1;
+                try lookups.append(self.allocator, Lookup{ .property = prop_name });
+            } else if (token.type == .open_square) {
+                // Index access: [0] or [variable]
+                self.pos += 1;
+                const expr = try self.allocator.create(Expression);
+                expr.* = try self.parseExpression();
+
+                if (self.pos >= self.tokens.len or self.tokens[self.pos].type != .close_square) {
+                    return ParserError.UnexpectedToken;
+                }
+                self.pos += 1;
+                try lookups.append(self.allocator, Lookup{ .index = expr });
+            } else {
+                break;
+            }
+        }
+
+        return try lookups.toOwnedSlice(self.allocator);
+    }
+
+    /// Parse a range: (1..5)
+    fn parseRange(self: *Parser) ParserError!Expression {
+        // Consume (
+        self.pos += 1;
+
+        // Parse start expression
+        const start = try self.allocator.create(Expression);
+        start.* = try self.parseExpression();
+
+        // Consume ..
+        if (self.pos >= self.tokens.len or self.tokens[self.pos].type != .dotdot) {
+            return ParserError.UnexpectedToken;
+        }
+        self.pos += 1;
+
+        // Parse end expression
+        const end = try self.allocator.create(Expression);
+        end.* = try self.parseExpression();
+
+        // Consume )
+        if (self.pos >= self.tokens.len or self.tokens[self.pos].type != .close_round) {
+            return ParserError.UnexpectedToken;
+        }
+        self.pos += 1;
+
+        return Expression{
+            .range = Range{
+                .start = start,
+                .end = end,
+            },
+        };
+    }
+
+    /// Parse a condition: age >= 18 or name == "bob"
+    pub fn parseCondition(self: *Parser) ParserError!Condition {
+        const left = try self.parseExpression();
+
+        // Check for comparison operator
+        if (self.pos < self.tokens.len and self.tokens[self.pos].type == .comparison) {
+            const op = try self.allocator.dupe(u8, self.tokens[self.pos].value);
+            self.pos += 1;
+
+            const right = try self.parseExpression();
+
+            return Condition{
+                .left = left,
+                .operator = op,
+                .right = right,
+                .next = null,
+                .is_or = false,
+            };
+        }
+
+        // No operator - just truthiness check
+        return Condition{
+            .left = left,
+            .operator = null,
+            .right = null,
+            .next = null,
+            .is_or = false,
+        };
+    }
+
+    /// Parse filters: | upcase | replace: 'a', 'b'
+    pub fn parseFilters(self: *Parser) ParserError![]Filter {
+        var filters = std.ArrayListUnmanaged(Filter){};
+
+        while (self.pos < self.tokens.len and self.tokens[self.pos].type == .pipe) {
+            self.pos += 1; // consume |
+
+            // Filter name
+            if (self.pos >= self.tokens.len or self.tokens[self.pos].type != .identifier) {
+                return ParserError.UnexpectedToken;
+            }
+            const filter_name = try self.allocator.dupe(u8, self.tokens[self.pos].value);
+            self.pos += 1;
+
+            // Optional arguments after :
+            var args = std.ArrayListUnmanaged(Expression){};
+            if (self.pos < self.tokens.len and self.tokens[self.pos].type == .colon) {
+                self.pos += 1; // consume :
+
+                // Parse first argument
+                try args.append(self.allocator, try self.parseExpression());
+
+                // Parse additional arguments separated by commas
+                while (self.pos < self.tokens.len and self.tokens[self.pos].type == .comma) {
+                    self.pos += 1; // consume ,
+                    try args.append(self.allocator, try self.parseExpression());
+                }
+            }
+
+            try filters.append(self.allocator, Filter{
+                .name = filter_name,
+                .args = try args.toOwnedSlice(self.allocator),
+            });
+        }
+
+        return try filters.toOwnedSlice(self.allocator);
+    }
+
+    /// Check if current token matches type
+    pub fn look(self: *const Parser, token_type: LexerTokenType) bool {
+        if (self.pos >= self.tokens.len) {
+            return false;
+        }
+        return self.tokens[self.pos].type == token_type;
+    }
+
+    /// Check if token at offset matches type
+    pub fn lookAhead(self: *const Parser, token_type: LexerTokenType, offset: usize) bool {
+        const pos = self.pos + offset;
+        if (pos >= self.tokens.len) {
+            return false;
+        }
+        return self.tokens[pos].type == token_type;
+    }
+};
+
+// Tests
+const testing = std.testing;
+
+fn freeTokens(tokens: []const LexerToken, allocator: Allocator) void {
+    for (tokens) |t| {
+        switch (t.type) {
+            .identifier, .number, .string, .comparison => allocator.free(t.value),
+            else => {},
+        }
+    }
+    allocator.free(tokens);
+}
+
+test "Parser - simple variable" {
+    const tokens = try Lexer.tokenize("user", testing.allocator);
+    defer freeTokens(tokens, testing.allocator);
+
+    var parser = Parser.init(testing.allocator, tokens);
+    var expr = try parser.parseExpression();
+    defer expr.deinit(testing.allocator);
+
+    try testing.expect(expr == .variable);
+    try testing.expectEqualStrings("user", expr.variable.name);
+    try testing.expectEqual(@as(usize, 0), expr.variable.lookups.len);
+}
+
+test "Parser - property access" {
+    const tokens = try Lexer.tokenize("user.name", testing.allocator);
+    defer freeTokens(tokens, testing.allocator);
+
+    var parser = Parser.init(testing.allocator, tokens);
+    var expr = try parser.parseExpression();
+    defer expr.deinit(testing.allocator);
+
+    try testing.expect(expr == .variable);
+    try testing.expectEqualStrings("user", expr.variable.name);
+    try testing.expectEqual(@as(usize, 1), expr.variable.lookups.len);
+    try testing.expect(expr.variable.lookups[0] == .property);
+    try testing.expectEqualStrings("name", expr.variable.lookups[0].property);
+}
+
+test "Parser - string literal" {
+    const tokens = try Lexer.tokenize("\"hello\"", testing.allocator);
+    defer freeTokens(tokens, testing.allocator);
+
+    var parser = Parser.init(testing.allocator, tokens);
+    var expr = try parser.parseExpression();
+    defer expr.deinit(testing.allocator);
+
+    try testing.expect(expr == .literal);
+    try testing.expect(expr.literal == .string);
+    try testing.expectEqualStrings("hello", expr.literal.string);
+}
+
+test "Parser - number literal" {
+    const tokens = try Lexer.tokenize("42", testing.allocator);
+    defer freeTokens(tokens, testing.allocator);
+
+    var parser = Parser.init(testing.allocator, tokens);
+    var expr = try parser.parseExpression();
+    defer expr.deinit(testing.allocator);
+
+    try testing.expect(expr == .literal);
+    try testing.expect(expr.literal == .number);
+    try testing.expectEqual(@as(f64, 42), expr.literal.number);
+}
+
+test "Parser - range" {
+    const tokens = try Lexer.tokenize("(1..5)", testing.allocator);
+    defer freeTokens(tokens, testing.allocator);
+
+    var parser = Parser.init(testing.allocator, tokens);
+    var expr = try parser.parseExpression();
+    defer expr.deinit(testing.allocator);
+
+    try testing.expect(expr == .range);
+    try testing.expect(expr.range.start.* == .literal);
+    try testing.expect(expr.range.end.* == .literal);
+    try testing.expectEqual(@as(f64, 1), expr.range.start.literal.number);
+    try testing.expectEqual(@as(f64, 5), expr.range.end.literal.number);
+}
+
+test "Parser - condition" {
+    const tokens = try Lexer.tokenize("age >= 18", testing.allocator);
+    defer freeTokens(tokens, testing.allocator);
+
+    var parser = Parser.init(testing.allocator, tokens);
+    var cond = try parser.parseCondition();
+    defer cond.deinit(testing.allocator);
+
+    try testing.expect(cond.left == .variable);
+    try testing.expectEqualStrings("age", cond.left.variable.name);
+    try testing.expectEqualStrings(">=", cond.operator.?);
+    try testing.expect(cond.right.? == .literal);
+    try testing.expectEqual(@as(f64, 18), cond.right.?.literal.number);
+}
+
+test "Parser - filters" {
+    const tokens = try Lexer.tokenize("| upcase | replace: 'a', 'b'", testing.allocator);
+    defer freeTokens(tokens, testing.allocator);
+
+    var parser = Parser.init(testing.allocator, tokens);
+    const filters = try parser.parseFilters();
+    defer {
+        for (filters) |*f| {
+            var filter = f.*;
+            filter.deinit(testing.allocator);
+        }
+        testing.allocator.free(filters);
+    }
+
+    try testing.expectEqual(@as(usize, 2), filters.len);
+
+    try testing.expectEqualStrings("upcase", filters[0].name);
+    try testing.expectEqual(@as(usize, 0), filters[0].args.len);
+
+    try testing.expectEqualStrings("replace", filters[1].name);
+    try testing.expectEqual(@as(usize, 2), filters[1].args.len);
+}

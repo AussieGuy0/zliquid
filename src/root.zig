@@ -1,0 +1,23 @@
+//! Liquid template engine for Zig
+//! This is the main entry point for the library
+
+const std = @import("std");
+
+// Public API exports
+pub const Template = @import("template.zig").Template;
+pub const Value = @import("value.zig").Value;
+pub const Context = @import("context.zig").Context;
+
+// Import all test files to ensure they're discovered
+test {
+    std.testing.refAllDecls(@This());
+    _ = @import("value.zig");
+    _ = @import("token.zig");
+    _ = @import("tokenizer.zig");
+    _ = @import("lexer.zig");
+    _ = @import("parser.zig");
+    _ = @import("ast.zig");
+    _ = @import("context.zig");
+    _ = @import("template.zig");
+    _ = @import("filters/string.zig");
+}
