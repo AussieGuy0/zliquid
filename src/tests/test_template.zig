@@ -77,6 +77,6 @@ pub fn main() !void {
     std.debug.print("X assign tag - Phase 4\n", .{});
     std.debug.print("X for loops - Phase 5\n", .{});
     std.debug.print("X if conditionals - Phase 4\n", .{});
-    std.debug.print("X Filters: group_by_exp, date - Phase 6\n", .{});
+    std.debug.print("X Filters: date - Phase 6\n", .{});
     std.debug.print("\nYour full template requires Phase 4 and 5!\n", .{});
 }

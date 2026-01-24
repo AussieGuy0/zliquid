@@ -94,7 +94,6 @@ const FilterType = enum {
     reverse,
     sort,
     group_by,
-    group_by_exp,
 
     // General filters
     default,
@@ -124,7 +123,6 @@ const FilterType = enum {
             .{ "reverse", .reverse },
             .{ "sort", .sort },
             .{ "group_by", .group_by },
-            .{ "group_by_exp", .group_by_exp },
 
             // General filters
             .{ "default", .default },
@@ -1175,14 +1173,6 @@ pub const Template = struct {
                 return try value.clone(allocator);
             },
 
-            .group_by_exp => {
-                // group_by_exp needs special handling to evaluate expressions for each item
-                if (filter.args.len >= 2) {
-                    return try applyGroupByExp(allocator, ctx, value, filter.args);
-                }
-                return try value.clone(allocator);
-            },
-
             // General filters
             .default => {
                 if (filter.args.len >= 1) {
@@ -1216,128 +1206,6 @@ pub const Template = struct {
                 return try value.clone(allocator);
             },
         }
-    }
-
-    /// Helper function to apply group_by_exp filter
-    /// This evaluates an expression for each item in the array and groups by the result
-    fn applyGroupByExp(allocator: Allocator, ctx: *const Context, value: Value, args: []Expression) !Value {
-        if (value != .array) {
-            return try value.clone(allocator);
-        }
-
-        const arr = value.array;
-        if (arr.len == 0) {
-            return Value{ .array = try allocator.alloc(Value, 0) };
-        }
-
-        if (args.len < 2) {
-            return try value.clone(allocator);
-        }
-
-        // First arg is the variable name (e.g., "post")
-        const var_name_val = try ctx.evaluate(args[0]);
-        const var_name = try var_name_val.toString(allocator);
-        defer allocator.free(var_name);
-
-        // Second arg is the expression as a string (e.g., "post.date | date: '%Y'")
-        const expr_str_val = try ctx.evaluate(args[1]);
-        const expr_str = try expr_str_val.toString(allocator);
-        defer allocator.free(expr_str);
-
-        // Tokenize and parse the expression
-        const tokens = try Lexer.tokenize(expr_str, allocator);
-        defer allocator.free(tokens);
-
-        var parser = Parser.init(allocator, tokens);
-
-        const parsed_expr = try parser.parseExpression();
-        const filters = try parser.parseFilters();
-
-        // Use a hash map to collect groups
-        var groups = std.StringHashMap(std.ArrayList(Value)).init(allocator);
-        defer {
-            var it = groups.iterator();
-            while (it.next()) |entry| {
-                entry.value_ptr.deinit(allocator);
-                allocator.free(entry.key_ptr.*);
-            }
-            groups.deinit();
-        }
-
-        // Group items by evaluating the expression for each item
-        // We need a mutable context, so we create a copy
-        var mutable_ctx = try Context.init(allocator);
-        defer mutable_ctx.deinit();
-
-        // Copy all variables from the original context
-        for (ctx.scopes.items) |scope| {
-            var it = scope.iterator();
-            while (it.next()) |entry| {
-                try mutable_ctx.set(entry.key_ptr.*, try entry.value_ptr.clone(allocator));
-            }
-        }
-
-        for (arr) |item| {
-            // Push a new scope for this item
-            try mutable_ctx.push();
-            defer mutable_ctx.pop();
-
-            try mutable_ctx.set(var_name, try item.clone(allocator));
-
-            // Evaluate the main expression
-            var result_val = try mutable_ctx.evaluate(parsed_expr);
-
-            // Apply filters
-            for (filters) |filt| {
-                result_val = try applyFilterForGroupBy(allocator, &mutable_ctx, result_val, filt);
-            }
-
-            // Get the string key for grouping
-            const key = try result_val.toString(allocator);
-
-            const gop = try groups.getOrPut(key);
-            if (!gop.found_existing) {
-                gop.value_ptr.* = std.ArrayList(Value){};
-            } else {
-                allocator.free(key);
-            }
-
-            try gop.value_ptr.append(allocator, try item.clone(allocator));
-        }
-
-        // Convert groups to array of {name, items} objects
-        var result = try allocator.alloc(Value, groups.count());
-        var it = groups.iterator();
-        var idx: usize = 0;
-        while (it.next()) |entry| : (idx += 1) {
-            var group_obj = std.StringHashMap(Value).init(allocator);
-            try group_obj.put("name", Value{ .string = try allocator.dupe(u8, entry.key_ptr.*) });
-
-            const items = try entry.value_ptr.toOwnedSlice(allocator);
-            try group_obj.put("items", Value{ .array = items });
-
-            result[idx] = Value{ .object = group_obj };
-        }
-
-        return Value{ .array = result };
-    }
-
-    /// Helper to apply filters within group_by_exp
-    fn applyFilterForGroupBy(allocator: Allocator, ctx: *const Context, val: Value, filt: Filter) !Value {
-        const general_filters = @import("filters/general.zig");
-
-        // For now, we'll support the date filter which is what we need
-        if (std.mem.eql(u8, filt.name, "date")) {
-            if (filt.args.len >= 1) {
-                const format_val = try ctx.evaluate(filt.args[0]);
-                const format = try format_val.toString(allocator);
-                defer allocator.free(format);
-                return try general_filters.date(allocator, val, format);
-            }
-        }
-
-        // For unknown filters, just return the value
-        return try val.clone(allocator);
     }
 };
 
@@ -1511,136 +1379,6 @@ test "Template - nested for loops" {
     try testing.expect(std.mem.indexOf(u8, output, "Outer: 2") != null);
     try testing.expect(std.mem.indexOf(u8, output, "Inner: 1") != null);
     try testing.expect(std.mem.indexOf(u8, output, "Inner: 2") != null);
-}
-
-test "Template - group_by_exp with date filter" {
-    var tmpl = Template.init(testing.allocator);
-    defer tmpl.deinit();
-
-    var render_arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer render_arena.deinit();
-    const arena = render_arena.allocator();
-
-    var ctx = try Context.init(arena);
-    defer ctx.deinit();
-
-    // Create test data
-    var site = std.StringHashMap(Value).init(arena);
-    var posts = try arena.alloc(Value, 3);
-
-    var post1 = std.StringHashMap(Value).init(arena);
-    try post1.put("title", Value{ .string = "Post 1" });
-    try post1.put("date", Value{ .string = "2024-12-15" });
-    posts[0] = Value{ .object = post1 };
-
-    var post2 = std.StringHashMap(Value).init(arena);
-    try post2.put("title", Value{ .string = "Post 2" });
-    try post2.put("date", Value{ .string = "2024-11-03" });
-    posts[1] = Value{ .object = post2 };
-
-    var post3 = std.StringHashMap(Value).init(arena);
-    try post3.put("title", Value{ .string = "Post 3" });
-    try post3.put("date", Value{ .string = "2023-06-12" });
-    posts[2] = Value{ .object = post3 };
-
-    try site.put("posts", Value{ .array = posts });
-    try ctx.set("site", Value{ .object = site });
-
-    const template =
-        \\{% assign postsByYear = site.posts | group_by_exp:"post", "post.date | date: '%Y'" %}
-        \\{% for year in postsByYear %}
-        \\{{ year.name }}
-        \\{% endfor %}
-    ;
-
-    try tmpl.parse(template);
-
-    const output = try tmpl.renderWithContext(testing.allocator, &ctx);
-    defer testing.allocator.free(output);
-
-    // Should have both years
-    try testing.expect(std.mem.indexOf(u8, output, "2024") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "2023") != null);
-}
-
-test "Template - complete articles template" {
-    var tmpl = Template.init(testing.allocator);
-    defer tmpl.deinit();
-
-    var render_arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer render_arena.deinit();
-    const arena = render_arena.allocator();
-
-    var ctx = try Context.init(arena);
-    defer ctx.deinit();
-
-    // Create test data
-    var site = std.StringHashMap(Value).init(arena);
-    var posts = try arena.alloc(Value, 2);
-
-    var post1 = std.StringHashMap(Value).init(arena);
-    try post1.put("url", Value{ .string = "/2024/12/article" });
-    try post1.put("title", Value{ .string = "Article Title" });
-    try post1.put("date", Value{ .string = "2024-12-15" });
-    var tags1 = try arena.alloc(Value, 2);
-    tags1[0] = Value{ .string = "zig" };
-    tags1[1] = Value{ .string = "liquid" };
-    try post1.put("tags", Value{ .array = tags1 });
-    posts[0] = Value{ .object = post1 };
-
-    var post2 = std.StringHashMap(Value).init(arena);
-    try post2.put("url", Value{ .string = "/2023/06/old" });
-    try post2.put("title", Value{ .string = "Old Article" });
-    try post2.put("date", Value{ .string = "2023-06-12" });
-    var tags2 = try arena.alloc(Value, 1);
-    tags2[0] = Value{ .string = "web" };
-    try post2.put("tags", Value{ .array = tags2 });
-    posts[1] = Value{ .object = post2 };
-
-    try site.put("posts", Value{ .array = posts });
-    try ctx.set("site", Value{ .object = site });
-
-    const template =
-        \\<h1>Articles</h1>
-        \\{% assign postsByYear = site.posts | group_by_exp:"post", "post.date | date: '%Y'" %}
-        \\{% for year in postsByYear %}
-        \\<h2>{{ year.name }}</h2>
-        \\{% for post in year.items %}
-        \\<article>
-        \\<a href="{{ post.url }}">{{ post.title }}</a>
-        \\<span>{{ post.date | date: "%-d %B" }}</span>
-        \\{% for tag in post.tags %}
-        \\<span class="tag">{{ tag }}</span>
-        \\{% endfor %}
-        \\</article>
-        \\{% endfor %}
-        \\{% endfor %}
-    ;
-
-    try tmpl.parse(template);
-
-    const output = try tmpl.renderWithContext(testing.allocator, &ctx);
-    defer testing.allocator.free(output);
-
-    // Verify structure
-    try testing.expect(std.mem.indexOf(u8, output, "<h1>Articles</h1>") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "<h2>2024</h2>") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "<h2>2023</h2>") != null);
-    
-    // Verify posts
-    try testing.expect(std.mem.indexOf(u8, output, "Article Title") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "Old Article") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "/2024/12/article") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "/2023/06/old") != null);
-    
-    // Verify date formatting
-    try testing.expect(std.mem.indexOf(u8, output, "15 December") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "12 June") != null);
-    
-    // Verify tags
-    try testing.expect(std.mem.indexOf(u8, output, "zig") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "liquid") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "web") != null);
 }
 
 test "Template - date_to_string filter" {
