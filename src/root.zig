@@ -5,8 +5,10 @@ const std = @import("std");
 
 // Public API exports
 pub const Template = @import("template.zig").Template;
+pub const CustomFilterFn = @import("template.zig").CustomFilterFn;
 pub const Value = @import("value.zig").Value;
 pub const Context = @import("context.zig").Context;
+pub const Expression = @import("ast.zig").Expression;
 
 // Import all test files to ensure they're discovered
 test {

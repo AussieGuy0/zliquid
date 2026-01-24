@@ -37,6 +37,21 @@ pub fn date(allocator: Allocator, value: Value, format: []const u8) !Value {
         else => return Value{ .string = try allocator.dupe(u8, "") },
     };
 
+    // Special case: %s format with a Unix timestamp string - return as-is
+    if (std.mem.eql(u8, format, "%s")) {
+        // If the value is already a numeric string (Unix timestamp), return it
+        var is_numeric = date_str.len > 0;
+        for (date_str) |c| {
+            if (c < '0' or c > '9') {
+                is_numeric = false;
+                break;
+            }
+        }
+        if (is_numeric) {
+            return Value{ .string = try allocator.dupe(u8, date_str) };
+        }
+    }
+
     if (date_str.len < 10) {
         return Value{ .string = try allocator.dupe(u8, "") };
     }
@@ -108,10 +123,10 @@ pub fn date(allocator: Allocator, value: Value, format: []const u8) !Value {
     return Value{ .string = try result.toOwnedSlice(allocator) };
 }
 
-/// Format a date to a long string format: "15 Dec 2024"
+/// Format a date to a long string format: "01 Dec 2024"
 /// Jekyll's date_to_string filter
 pub fn date_to_string(allocator: Allocator, value: Value) !Value {
-    return date(allocator, value, "%-d %b %Y");
+    return date(allocator, value, "%d %b %Y");
 }
 
 /// Format a date to a long string format: "15 December 2024"

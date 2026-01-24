@@ -137,21 +137,39 @@ const FilterType = enum {
     }
 };
 
+/// Custom filter function signature
+/// Allows external code to register custom filters
+pub const CustomFilterFn = *const fn (
+    allocator: Allocator,
+    ctx: *const Context,
+    value: Value,
+    args: []Expression,
+) anyerror!Value;
+
 /// Main template struct
 pub const Template = struct {
     allocator: Allocator,
     nodes: []Node,
     parse_arena: std.heap.ArenaAllocator,
+    custom_filters: std.StringHashMapUnmanaged(CustomFilterFn),
 
     pub fn init(allocator: Allocator) Template {
         return .{
             .allocator = allocator,
             .nodes = &[_]Node{},
             .parse_arena = std.heap.ArenaAllocator.init(allocator),
+            .custom_filters = .{},
         };
     }
 
+    /// Register a custom filter function
+    /// Custom filters take precedence over unknown filters but not built-in filters
+    pub fn registerFilter(self: *Template, name: []const u8, filter_fn: CustomFilterFn) !void {
+        try self.custom_filters.put(self.allocator, name, filter_fn);
+    }
+
     pub fn deinit(self: *Template) void {
+        self.custom_filters.deinit(self.allocator);
         self.parse_arena.deinit();
     }
 
@@ -1083,7 +1101,7 @@ pub const Template = struct {
     }
 
     /// Apply a filter to a value
-    fn applyFilter(_: *const Template, allocator: Allocator, ctx: *const Context, value: Value, filter: Filter) !Value {
+    fn applyFilter(self: *const Template, allocator: Allocator, ctx: *const Context, value: Value, filter: Filter) !Value {
         // Import filter implementations
         const string_filters = @import("filters/string.zig");
         const array_filters = @import("filters/array.zig");
@@ -1189,8 +1207,14 @@ pub const Template = struct {
             .date_to_string => return try general_filters.date_to_string(allocator, value),
             .date_to_long_string => return try general_filters.date_to_long_string(allocator, value),
 
-            // Unknown filter - return value unchanged
-            .unknown => return try value.clone(allocator),
+            // Unknown filter - check custom filters
+            .unknown => {
+                if (self.custom_filters.get(filter.name)) |custom_fn| {
+                    return try custom_fn(allocator, ctx, value, filter.args);
+                }
+                // No custom filter found - return value unchanged
+                return try value.clone(allocator);
+            },
         }
     }
 
