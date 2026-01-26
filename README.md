@@ -31,11 +31,15 @@ exe.root_module.addImport("zliquid", zliquid.module("zliquid"));
 zig build
 ```
 
+## Tests
 Run tests:
 
 ```bash
 zig build test
 ```
+
+Also can run https://github.com/Shopify/liquid-spec tests against this repo,
+read ./liquid-specs/README.md for more info.
 
 ## Usage
 
@@ -87,9 +91,13 @@ const liquid = @import("zliquid");
 
 // Define a custom filter that wraps a value in quotes
 fn quote(
+-   // Use this for any allocations in the filter
     allocator: std.mem.Allocator,
+    // The template context (access variables with `ctx.get("name")`)
     ctx: *const liquid.Context,
+    // value`: The input value being filtered (left side of the pipe)
     value: liquid.Value,
+    // `args`: Filter arguments (e.g., for `| date: "%Y"`, args contains the format string)
     args: []liquid.Expression,
 ) anyerror!liquid.Value {
     _ = ctx;
@@ -121,21 +129,3 @@ pub fn main() !void {
     // Output: "Alice"
 }
 ```
-
-### Filter Function Signature
-
-Custom filters must match this signature:
-
-```zig
-pub const CustomFilterFn = *const fn (
-    allocator: std.mem.Allocator,
-    ctx: *const Context,
-    value: Value,
-    args: []Expression,
-) anyerror!Value;
-```
-
-- `allocator`: Use this for any allocations in the filter
-- `ctx`: The template context (access variables with `ctx.get("name")`)
-- `value`: The input value being filtered (left side of the pipe)
-- `args`: Filter arguments (e.g., for `| date: "%Y"`, args contains the format string)

@@ -135,9 +135,15 @@ pub const Context = struct {
             return Value{ .nil = {} };
         };
 
-        // Apply lookups
+        // Apply lookups (each lookup returns a cloned value)
         for (var_path.lookups) |lookup| {
             current = try self.applyLookup(current, lookup);
+        }
+
+        // If no lookups were applied, we need to clone the value
+        // to avoid returning a reference to context-owned data
+        if (var_path.lookups.len == 0) {
+            return try current.clone(self.allocator);
         }
 
         return current;
@@ -150,6 +156,26 @@ pub const Context = struct {
                 // Property access: value.property
                 switch (value) {
                     .object => |obj| {
+                        // Special properties for hashes
+                        if (std.mem.eql(u8, prop_name, "size")) {
+                            return Value{ .number = @as(f64, @floatFromInt(obj.count())) };
+                        }
+                        if (std.mem.eql(u8, prop_name, "first")) {
+                            var it = obj.iterator();
+                            if (it.next()) |entry| {
+                                const key = entry.key_ptr.*;
+                                const val_str = try entry.value_ptr.*.toString(self.allocator);
+                                defer self.allocator.free(val_str);
+                                const result = try self.allocator.alloc(u8, key.len + val_str.len);
+                                @memcpy(result[0..key.len], key);
+                                @memcpy(result[key.len..], val_str);
+                                return Value{ .string = result };
+                            }
+                            return Value{ .string = try self.allocator.dupe(u8, "") };
+                        }
+                        if (std.mem.eql(u8, prop_name, "last")) {
+                            return Value{ .string = try self.allocator.dupe(u8, "") };
+                        }
                         if (obj.get(prop_name)) |prop_value| {
                             return try prop_value.clone(self.allocator);
                         }

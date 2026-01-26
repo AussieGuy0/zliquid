@@ -127,6 +127,65 @@ pub fn sort(allocator: Allocator, value: Value, property: ?[]const u8) !Value {
     return Value{ .array = sorted };
 }
 
+/// Get the first element of an array, first character of a string, or first key+value of a hash
+pub fn first(allocator: Allocator, value: Value) !Value {
+    switch (value) {
+        .array => |arr| {
+            if (arr.len == 0) {
+                return Value{ .nil = {} };
+            }
+            return try arr[0].clone(allocator);
+        },
+        .string => |s| {
+            if (s.len == 0) {
+                return Value{ .string = try allocator.dupe(u8, "") };
+            }
+            // Return first character
+            return Value{ .string = try allocator.dupe(u8, s[0..1]) };
+        },
+        .object => |obj| {
+            // For hash, return first key+value concatenated
+            var it = obj.iterator();
+            if (it.next()) |entry| {
+                const key = entry.key_ptr.*;
+                const val_str = try entry.value_ptr.*.toString(allocator);
+                defer allocator.free(val_str);
+                // Concatenate key and value
+                const result = try allocator.alloc(u8, key.len + val_str.len);
+                @memcpy(result[0..key.len], key);
+                @memcpy(result[key.len..], val_str);
+                return Value{ .string = result };
+            }
+            return Value{ .string = try allocator.dupe(u8, "") };
+        },
+        else => return Value{ .nil = {} },
+    }
+}
+
+/// Get the last element of an array, last character of a string, or empty for hash
+pub fn last(allocator: Allocator, value: Value) !Value {
+    switch (value) {
+        .array => |arr| {
+            if (arr.len == 0) {
+                return Value{ .nil = {} };
+            }
+            return try arr[arr.len - 1].clone(allocator);
+        },
+        .string => |s| {
+            if (s.len == 0) {
+                return Value{ .string = try allocator.dupe(u8, "") };
+            }
+            // Return last character
+            return Value{ .string = try allocator.dupe(u8, s[s.len - 1 ..]) };
+        },
+        .object => {
+            // For hash, return empty (Ruby quirk)
+            return Value{ .string = try allocator.dupe(u8, "") };
+        },
+        else => return Value{ .nil = {} },
+    }
+}
+
 /// Group array items by a property value
 /// Returns array of objects with "name" and "items" keys
 pub fn group_by(allocator: Allocator, value: Value, property: []const u8) !Value {
@@ -182,4 +241,149 @@ pub fn group_by(allocator: Allocator, value: Value, property: []const u8) !Value
     }
 
     return Value{ .array = result };
+}
+
+/// Map array elements to a property value
+pub fn map(allocator: Allocator, value: Value, property: []const u8) !Value {
+    if (value != .array) {
+        return Value{ .array = try allocator.alloc(Value, 0) };
+    }
+
+    const arr = value.array;
+    var result = try allocator.alloc(Value, arr.len);
+
+    for (arr, 0..) |item, i| {
+        if (item == .object) {
+            if (item.object.get(property)) |prop_value| {
+                result[i] = try prop_value.clone(allocator);
+            } else {
+                result[i] = Value{ .nil = {} };
+            }
+        } else {
+            result[i] = Value{ .nil = {} };
+        }
+    }
+
+    return Value{ .array = result };
+}
+
+/// Filter array to items where property matches value
+pub fn where(allocator: Allocator, value: Value, property: []const u8, match_value: ?Value) !Value {
+    if (value != .array) {
+        return Value{ .array = try allocator.alloc(Value, 0) };
+    }
+
+    const arr = value.array;
+    var result = std.ArrayListUnmanaged(Value){};
+
+    for (arr) |item| {
+        if (item != .object) continue;
+
+        if (item.object.get(property)) |prop_value| {
+            const matches = if (match_value) |mv|
+                prop_value.equals(mv)
+            else
+                prop_value.isTruthy();
+
+            if (matches) {
+                try result.append(allocator, try item.clone(allocator));
+            }
+        }
+    }
+
+    return Value{ .array = try result.toOwnedSlice(allocator) };
+}
+
+/// Concatenate two arrays
+pub fn concat(allocator: Allocator, value: Value, other: Value) !Value {
+    const arr1 = if (value == .array) value.array else &[_]Value{};
+    const arr2 = if (other == .array) other.array else &[_]Value{};
+
+    var result = try allocator.alloc(Value, arr1.len + arr2.len);
+
+    for (arr1, 0..) |item, i| {
+        result[i] = try item.clone(allocator);
+    }
+    for (arr2, 0..) |item, i| {
+        result[arr1.len + i] = try item.clone(allocator);
+    }
+
+    return Value{ .array = result };
+}
+
+/// Remove nil values from array
+pub fn compact(allocator: Allocator, value: Value) !Value {
+    if (value != .array) {
+        return Value{ .array = try allocator.alloc(Value, 0) };
+    }
+
+    const arr = value.array;
+    var result = std.ArrayListUnmanaged(Value){};
+
+    for (arr) |item| {
+        if (item != .nil) {
+            try result.append(allocator, try item.clone(allocator));
+        }
+    }
+
+    return Value{ .array = try result.toOwnedSlice(allocator) };
+}
+
+/// Remove duplicate values from array
+pub fn uniq(allocator: Allocator, value: Value) !Value {
+    if (value != .array) {
+        return Value{ .array = try allocator.alloc(Value, 0) };
+    }
+
+    const arr = value.array;
+    var result = std.ArrayListUnmanaged(Value){};
+
+    for (arr) |item| {
+        // Check if item already exists in result
+        var found = false;
+        for (result.items) |existing| {
+            if (item.equals(existing)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            try result.append(allocator, try item.clone(allocator));
+        }
+    }
+
+    return Value{ .array = try result.toOwnedSlice(allocator) };
+}
+
+/// Extract a slice from an array or string
+pub fn slice(allocator: Allocator, value: Value, start: i64, length: ?usize) !Value {
+    switch (value) {
+        .array => |arr| {
+            // Handle negative start index
+            const actual_start: usize = if (start < 0)
+                if (@as(usize, @intCast(-start)) > arr.len) 0 else arr.len - @as(usize, @intCast(-start))
+            else
+                @min(@as(usize, @intCast(start)), arr.len);
+
+            const actual_length = if (length) |l| @min(l, arr.len - actual_start) else arr.len - actual_start;
+
+            var result = try allocator.alloc(Value, actual_length);
+            for (0..actual_length) |i| {
+                result[i] = try arr[actual_start + i].clone(allocator);
+            }
+            return Value{ .array = result };
+        },
+        .string => |s| {
+            // Handle negative start index
+            const actual_start: usize = if (start < 0)
+                if (@as(usize, @intCast(-start)) > s.len) 0 else s.len - @as(usize, @intCast(-start))
+            else
+                @min(@as(usize, @intCast(start)), s.len);
+
+            const actual_length = if (length) |l| @min(l, s.len - actual_start) else s.len - actual_start;
+
+            return Value{ .string = try allocator.dupe(u8, s[actual_start .. actual_start + actual_length]) };
+        },
+        else => return try value.clone(allocator),
+    }
 }

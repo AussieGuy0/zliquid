@@ -23,6 +23,12 @@ const ForParams = @import("tags/for.zig").ForParams;
 const ForloopVar = @import("tags/for.zig").ForloopVar;
 const Break = @import("tags/break.zig").Break;
 const Continue = @import("tags/continue.zig").Continue;
+const CaptureTag = @import("tags/capture.zig").Capture;
+const Raw = @import("tags/raw.zig").Raw;
+const Comment = @import("tags/raw.zig").Comment;
+const Increment = @import("tags/increment.zig").Increment;
+const Decrement = @import("tags/increment.zig").Decrement;
+const Cycle = @import("tags/cycle.zig").Cycle;
 const LexerError = @import("lexer.zig").LexerError;
 const ParserError = @import("parser.zig").ParserError;
 
@@ -45,6 +51,12 @@ pub const Node = union(enum) {
     for_loop: ForTag(Node),
     break_node: Break,
     continue_node: Continue,
+    capture: CaptureTag(Node),
+    raw: Raw,
+    comment: Comment,
+    increment: Increment,
+    decrement: Decrement,
+    cycle: Cycle,
 
     pub fn deinit(self: Node, allocator: Allocator) void {
         switch (self) {
@@ -57,6 +69,12 @@ pub const Node = union(enum) {
             .for_loop => |f| f.deinit(allocator),
             .break_node => |b| b.deinit(allocator),
             .continue_node => |c| c.deinit(allocator),
+            .capture => |cap| cap.deinit(allocator),
+            .raw => |r| r.deinit(allocator),
+            .comment => |com| com.deinit(allocator),
+            .increment => |inc| inc.deinit(allocator),
+            .decrement => |dec| dec.deinit(allocator),
+            .cycle => |cyc| cyc.deinit(allocator),
         }
     }
 };
@@ -88,18 +106,51 @@ const FilterType = enum {
     rstrip,
     replace,
     split,
+    append,
+    prepend,
+    remove,
+    remove_first,
+    truncate,
+    truncatewords,
+    strip_html,
+    strip_newlines,
+    newline_to_br,
+    escape,
+    url_encode,
+    url_decode,
 
     // Array filters
     join,
     reverse,
     sort,
     group_by,
+    first,
+    last,
+    map,
+    where,
+    concat,
+    compact,
+    uniq,
+    slice,
 
     // General filters
     default,
     date,
     date_to_string,
     date_to_long_string,
+
+    // Math filters
+    plus,
+    minus,
+    times,
+    divided_by,
+    @"modulo",
+    abs,
+    ceil,
+    floor,
+    round,
+    at_least,
+    at_most,
 
     // Unknown/unsupported filter
     unknown,
@@ -117,18 +168,51 @@ const FilterType = enum {
             .{ "rstrip", .rstrip },
             .{ "replace", .replace },
             .{ "split", .split },
+            .{ "append", .append },
+            .{ "prepend", .prepend },
+            .{ "remove", .remove },
+            .{ "remove_first", .remove_first },
+            .{ "truncate", .truncate },
+            .{ "truncatewords", .truncatewords },
+            .{ "strip_html", .strip_html },
+            .{ "strip_newlines", .strip_newlines },
+            .{ "newline_to_br", .newline_to_br },
+            .{ "escape", .escape },
+            .{ "url_encode", .url_encode },
+            .{ "url_decode", .url_decode },
 
             // Array filters
             .{ "join", .join },
             .{ "reverse", .reverse },
             .{ "sort", .sort },
             .{ "group_by", .group_by },
+            .{ "first", .first },
+            .{ "last", .last },
+            .{ "map", .map },
+            .{ "where", .where },
+            .{ "concat", .concat },
+            .{ "compact", .compact },
+            .{ "uniq", .uniq },
+            .{ "slice", .slice },
 
             // General filters
             .{ "default", .default },
             .{ "date", .date },
             .{ "date_to_string", .date_to_string },
             .{ "date_to_long_string", .date_to_long_string },
+
+            // Math filters
+            .{ "plus", .plus },
+            .{ "minus", .minus },
+            .{ "times", .times },
+            .{ "divided_by", .divided_by },
+            .{ "modulo", .@"modulo" },
+            .{ "abs", .abs },
+            .{ "ceil", .ceil },
+            .{ "floor", .floor },
+            .{ "round", .round },
+            .{ "at_least", .at_least },
+            .{ "at_most", .at_most },
         });
 
         return map.get(name) orelse .unknown;
@@ -197,18 +281,43 @@ pub const Template = struct {
         stop_tags: ?[]const []const u8,
     ) ParseError![]Node {
         var nodes = std.ArrayListUnmanaged(Node){};
+        var trim_next_text_left = false; // Whether to trim leading whitespace from next text
 
         while (index.* < tokens.len) {
             const token = tokens[index.*];
 
             switch (token.type) {
                 .text => {
-                    try nodes.append(arena, Node{ .text = token.content });
+                    var text = token.content;
+
+                    // Trim leading whitespace if previous token had trim_right
+                    if (trim_next_text_left) {
+                        text = std.mem.trimLeft(u8, text, " \t\r\n");
+                        trim_next_text_left = false;
+                    }
+
+                    // Check if next token has trim_left - if so, trim trailing whitespace
+                    if (index.* + 1 < tokens.len) {
+                        const next_token = tokens[index.* + 1];
+                        if ((next_token.type == .variable_start or next_token.type == .tag_start) and next_token.trim_left) {
+                            text = std.mem.trimRight(u8, text, " \t\r\n");
+                        }
+                    }
+
+                    // Only add non-empty text nodes
+                    if (text.len > 0) {
+                        try nodes.append(arena, Node{ .text = text });
+                    }
                     index.* += 1;
                 },
                 .variable_start => {
                     const variable = try self.parseVariable(arena, token.content);
                     try nodes.append(arena, Node{ .variable = variable });
+
+                    // Set flag if this token has trim_right
+                    if (token.trim_right) {
+                        trim_next_text_left = true;
+                    }
                     index.* += 1;
                 },
                 .variable_end => {
@@ -230,6 +339,11 @@ pub const Template = struct {
                     const maybe_node = try self.parseTag(arena, tokens, index);
                     if (maybe_node) |node| {
                         try nodes.append(arena, node);
+                    }
+
+                    // Set flag if this token has trim_right
+                    if (token.trim_right) {
+                        trim_next_text_left = true;
                     }
                 },
                 .tag_end => {
@@ -301,6 +415,22 @@ pub const Template = struct {
         } else if (std.mem.eql(u8, tag_name, "continue")) {
             index.* += 1; // Consume the tag
             return Node{ .continue_node = Continue{} };
+        } else if (std.mem.eql(u8, tag_name, "capture")) {
+            return try self.parseCaptureBlock(arena, tokens, index);
+        } else if (std.mem.eql(u8, tag_name, "raw")) {
+            return try self.parseRawBlock(arena, tokens, index);
+        } else if (std.mem.eql(u8, tag_name, "comment")) {
+            return try self.parseCommentBlock(arena, tokens, index);
+        } else if (std.mem.eql(u8, tag_name, "increment")) {
+            index.* += 1; // Consume the tag
+            const var_name = std.mem.trim(u8, trimmed[9..], " \t\r\n"); // Skip "increment"
+            return Node{ .increment = Increment{ .variable_name = try arena.dupe(u8, var_name) } };
+        } else if (std.mem.eql(u8, tag_name, "decrement")) {
+            index.* += 1; // Consume the tag
+            const var_name = std.mem.trim(u8, trimmed[9..], " \t\r\n"); // Skip "decrement"
+            return Node{ .decrement = Decrement{ .variable_name = try arena.dupe(u8, var_name) } };
+        } else if (std.mem.eql(u8, tag_name, "cycle")) {
+            return try self.parseCycleTag(arena, tokens, index);
         }
 
         // Unknown tag - skip it
@@ -549,22 +679,56 @@ pub const Template = struct {
         var params = ForParams{};
 
         // Look for parameters (limit, offset, reversed)
+        // Handle formats: "limit:4", "limit: 4", "limit: 4, offset: 2"
         if (std.mem.indexOf(u8, rest_after_in, " ")) |first_space| {
             collection_str = std.mem.trim(u8, rest_after_in[0..first_space], " \t\r\n");
             const params_str = std.mem.trim(u8, rest_after_in[first_space..], " \t\r\n");
 
-            // Parse parameters
-            var param_iter = std.mem.tokenizeAny(u8, params_str, " \t\r\n");
-            while (param_iter.next()) |param| {
-                if (std.mem.startsWith(u8, param, "limit:")) {
-                    const limit_str = param[6..];
-                    params.limit = std.fmt.parseInt(usize, limit_str, 10) catch null;
-                } else if (std.mem.startsWith(u8, param, "offset:")) {
-                    const offset_str = param[7..];
-                    params.offset = std.fmt.parseInt(usize, offset_str, 10) catch 0;
-                } else if (std.mem.eql(u8, param, "reversed")) {
+            // Remove commas and parse parameters
+            var i: usize = 0;
+            while (i < params_str.len) {
+                // Skip whitespace and commas
+                while (i < params_str.len and (params_str[i] == ' ' or params_str[i] == '\t' or params_str[i] == ',' or params_str[i] == '\r' or params_str[i] == '\n')) : (i += 1) {}
+
+                if (i >= params_str.len) break;
+
+                // Check for "reversed" keyword
+                if (std.mem.startsWith(u8, params_str[i..], "reversed")) {
                     params.reversed = true;
+                    i += 8;
+                    continue;
                 }
+
+                // Check for "limit:" or "limit :"
+                if (std.mem.startsWith(u8, params_str[i..], "limit")) {
+                    i += 5;
+                    // Skip optional whitespace and colon
+                    while (i < params_str.len and (params_str[i] == ' ' or params_str[i] == '\t' or params_str[i] == ':')) : (i += 1) {}
+                    // Parse the number
+                    const start = i;
+                    while (i < params_str.len and params_str[i] >= '0' and params_str[i] <= '9') : (i += 1) {}
+                    if (i > start) {
+                        params.limit = std.fmt.parseInt(usize, params_str[start..i], 10) catch null;
+                    }
+                    continue;
+                }
+
+                // Check for "offset:" or "offset :"
+                if (std.mem.startsWith(u8, params_str[i..], "offset")) {
+                    i += 6;
+                    // Skip optional whitespace and colon
+                    while (i < params_str.len and (params_str[i] == ' ' or params_str[i] == '\t' or params_str[i] == ':')) : (i += 1) {}
+                    // Parse the number
+                    const start = i;
+                    while (i < params_str.len and params_str[i] >= '0' and params_str[i] <= '9') : (i += 1) {}
+                    if (i > start) {
+                        params.offset = std.fmt.parseInt(usize, params_str[start..i], 10) catch 0;
+                    }
+                    continue;
+                }
+
+                // Skip unknown characters
+                i += 1;
             }
         }
 
@@ -617,6 +781,159 @@ pub const Template = struct {
                 .else_nodes = else_nodes,
             },
         };
+    }
+
+    /// Parse a capture block: {% capture name %}...{% endcapture %}
+    fn parseCaptureBlock(self: *Template, arena: Allocator, tokens: []const Token, index: *usize) ParseError!?Node {
+        const capture_token = tokens[index.*];
+        index.* += 1; // Consume "capture" tag
+
+        const capture_content = std.mem.trim(u8, capture_token.content, " \t\r\n");
+        const var_name = std.mem.trim(u8, capture_content[7..], " \t\r\n"); // Skip "capture"
+
+        // Parse nodes until "endcapture"
+        const stop_tags = [_][]const u8{"endcapture"};
+        const body_nodes = try self.parseNodesUntil(arena, tokens, index, &stop_tags);
+
+        // Consume "endcapture" tag
+        if (index.* < tokens.len) {
+            const end_tag = try self.getTagName(arena, tokens[index.*].content);
+            if (std.mem.eql(u8, end_tag, "endcapture")) {
+                index.* += 1;
+            }
+        }
+
+        return Node{
+            .capture = CaptureTag(Node){
+                .variable_name = try arena.dupe(u8, var_name),
+                .body_nodes = body_nodes,
+            },
+        };
+    }
+
+    /// Parse a raw block: {% raw %}...{% endraw %}
+    fn parseRawBlock(self: *Template, arena: Allocator, tokens: []const Token, index: *usize) ParseError!?Node {
+        index.* += 1; // Consume "raw" tag
+
+        // Collect all content until endraw
+        var content = std.ArrayListUnmanaged(u8){};
+
+        while (index.* < tokens.len) {
+            const token = tokens[index.*];
+
+            if (token.type == .tag_start) {
+                const tag_name = try self.getTagName(arena, token.content);
+                if (std.mem.eql(u8, tag_name, "endraw")) {
+                    index.* += 1; // Consume endraw
+                    break;
+                }
+            }
+
+            // Add raw content (including tags as text)
+            if (token.type == .text) {
+                try content.appendSlice(arena, token.content);
+            } else if (token.type == .variable_start) {
+                try content.appendSlice(arena, "{{");
+                try content.appendSlice(arena, token.content);
+                try content.appendSlice(arena, "}}");
+            } else if (token.type == .tag_start) {
+                try content.appendSlice(arena, "{%");
+                try content.appendSlice(arena, token.content);
+                try content.appendSlice(arena, "%}");
+            }
+            index.* += 1;
+        }
+
+        return Node{
+            .raw = Raw{ .content = try content.toOwnedSlice(arena) },
+        };
+    }
+
+    /// Parse a cycle tag: {% cycle 'one', 'two' %} or {% cycle 'group': 'one', 'two' %}
+    fn parseCycleTag(_: *Template, arena: Allocator, tokens: []const Token, index: *usize) ParseError!?Node {
+        const cycle_token = tokens[index.*];
+        index.* += 1; // Consume "cycle" tag
+
+        const content = std.mem.trim(u8, cycle_token.content, " \t\r\n");
+        const args_str = std.mem.trim(u8, content[5..], " \t\r\n"); // Skip "cycle"
+
+        // Check for named group (contains ':')
+        var group: ?[]const u8 = null;
+        var values_str = args_str;
+
+        // Look for group name (before colon)
+        if (std.mem.indexOf(u8, args_str, ":")) |colon_pos| {
+            // Check if the colon is part of a string literal
+            var in_string = false;
+            var quote_char: u8 = 0;
+            var is_group_sep = true;
+            for (args_str[0..colon_pos]) |c| {
+                if (!in_string and (c == '\'' or c == '"')) {
+                    in_string = true;
+                    quote_char = c;
+                } else if (in_string and c == quote_char) {
+                    in_string = false;
+                }
+            }
+            if (!in_string) {
+                is_group_sep = true;
+            }
+
+            if (is_group_sep) {
+                const group_part = std.mem.trim(u8, args_str[0..colon_pos], " \t\r\n");
+                // Remove quotes if present
+                if (group_part.len >= 2 and (group_part[0] == '\'' or group_part[0] == '"')) {
+                    group = try arena.dupe(u8, group_part[1 .. group_part.len - 1]);
+                } else {
+                    group = try arena.dupe(u8, group_part);
+                }
+                values_str = std.mem.trim(u8, args_str[colon_pos + 1 ..], " \t\r\n");
+            }
+        }
+
+        // Parse comma-separated values
+        var values = std.ArrayListUnmanaged(Expression){};
+        var iter = std.mem.splitScalar(u8, values_str, ',');
+        while (iter.next()) |val_str| {
+            const trimmed_val = std.mem.trim(u8, val_str, " \t\r\n");
+            if (trimmed_val.len == 0) continue;
+
+            // Parse as expression
+            const val_tokens = try Lexer.tokenize(trimmed_val, arena);
+            defer arena.free(val_tokens);
+
+            var parser = Parser.init(arena, val_tokens);
+            const expr = try parser.parseExpression();
+            try values.append(arena, expr);
+        }
+
+        return Node{
+            .cycle = Cycle{
+                .group = group,
+                .values = try values.toOwnedSlice(arena),
+            },
+        };
+    }
+
+    /// Parse a comment block: {% comment %}...{% endcomment %}
+    fn parseCommentBlock(self: *Template, _: Allocator, tokens: []const Token, index: *usize) ParseError!?Node {
+        index.* += 1; // Consume "comment" tag
+
+        // Skip all content until endcomment
+        while (index.* < tokens.len) {
+            const token = tokens[index.*];
+
+            if (token.type == .tag_start) {
+                const tag_name = try self.getTagName(self.parse_arena.allocator(), token.content);
+                if (std.mem.eql(u8, tag_name, "endcomment")) {
+                    index.* += 1; // Consume endcomment
+                    break;
+                }
+            }
+            index.* += 1;
+        }
+
+        return Node{ .comment = Comment{} };
     }
 
     /// Parse a condition from a string
@@ -729,7 +1046,7 @@ pub const Template = struct {
                                         _ = nested_nodes;
                                     }
                                 },
-                                .for_loop => {},
+                                .for_loop, .capture, .raw, .comment, .increment, .decrement, .cycle => {},
                                 .break_node => {},
                                 .continue_node => {},
                             }
@@ -776,7 +1093,7 @@ pub const Template = struct {
                                         _ = nested_nodes;
                                     }
                                 },
-                                .for_loop => {},
+                                .for_loop, .capture, .raw, .comment, .increment, .decrement, .cycle => {},
                                 .break_node => {},
                                 .continue_node => {},
                             }
@@ -823,7 +1140,7 @@ pub const Template = struct {
                                         _ = nested_nodes;
                                     }
                                 },
-                                .for_loop => {},
+                                .for_loop, .capture, .raw, .comment, .increment, .decrement, .cycle => {},
                                 .break_node => {},
                                 .continue_node => {},
                             }
@@ -893,13 +1210,17 @@ pub const Template = struct {
 
                                 // Render loop body
                                 var should_break = false;
+                                var should_continue = false;
                                 for (for_loop.getBodyNodes()) |body_node| {
                                     switch (body_node) {
                                         .break_node => {
                                             should_break = true;
                                             break;
                                         },
-                                        .continue_node => break,
+                                        .continue_node => {
+                                            should_continue = true;
+                                            break;
+                                        },
                                         .text => |text| try output.appendSlice(arena, text),
                                         .variable => |variable| {
                                             var value = try ctx.evaluate(variable.expression);
@@ -917,6 +1238,14 @@ pub const Template = struct {
                                             if (selected) |nodes| {
                                                 for (nodes) |n| {
                                                     switch (n) {
+                                                        .break_node => {
+                                                            should_break = true;
+                                                            break;
+                                                        },
+                                                        .continue_node => {
+                                                            should_continue = true;
+                                                            break;
+                                                        },
                                                         .text => |text| try output.appendSlice(arena, text),
                                                         .variable => |v| {
                                                             var value = try ctx.evaluate(v.expression);
@@ -930,6 +1259,7 @@ pub const Template = struct {
                                                     }
                                                 }
                                             }
+                                            if (should_break or should_continue) break;
                                         },
                                         .for_loop => |nested_for| {
                                             // Handle nested for loops
@@ -1029,6 +1359,85 @@ pub const Template = struct {
                 .continue_node => {
                     // Ignored at top level (only makes sense in loops)
                 },
+                .capture => |capture| {
+                    // Render body nodes into a temporary buffer
+                    var capture_output = std.ArrayListUnmanaged(u8){};
+                    for (capture.getBodyNodes()) |body_node| {
+                        switch (body_node) {
+                            .text => |text| try capture_output.appendSlice(arena, text),
+                            .variable => |variable| {
+                                var value = try ctx.evaluate(variable.expression);
+                                for (variable.filters) |filter| {
+                                    value = try self.applyFilter(arena, ctx, value, filter);
+                                }
+                                const str = try value.toString(arena);
+                                try capture_output.appendSlice(arena, str);
+                            },
+                            else => {},
+                        }
+                    }
+                    // Set the captured content as a variable
+                    try ctx.set(capture.getVariableName(), Value{ .string = try capture_output.toOwnedSlice(arena) });
+                },
+                .raw => |raw| {
+                    // Output raw content without processing
+                    try output.appendSlice(arena, raw.getContent());
+                },
+                .comment => {
+                    // Comments produce no output
+                },
+                .increment => |inc| {
+                    // Get current value or start at 0
+                    const var_name = inc.getVariableName();
+                    const current = if (ctx.get(var_name)) |v|
+                        @as(i64, @intFromFloat(try v.toNumber()))
+                    else
+                        @as(i64, 0);
+                    // Output current value
+                    const str = try std.fmt.allocPrint(arena, "{d}", .{current});
+                    try output.appendSlice(arena, str);
+                    // Increment for next use
+                    try ctx.set(var_name, Value{ .number = @as(f64, @floatFromInt(current + 1)) });
+                },
+                .decrement => |dec| {
+                    // Get current value or start at 0
+                    const var_name = dec.getVariableName();
+                    const current = if (ctx.get(var_name)) |v|
+                        @as(i64, @intFromFloat(try v.toNumber()))
+                    else
+                        @as(i64, 0);
+                    // Decrement first
+                    const new_val = current - 1;
+                    try ctx.set(var_name, Value{ .number = @as(f64, @floatFromInt(new_val)) });
+                    // Output new value
+                    const str = try std.fmt.allocPrint(arena, "{d}", .{new_val});
+                    try output.appendSlice(arena, str);
+                },
+                .cycle => |cyc| {
+                    // Build cycle key (group name or default)
+                    const cycle_key = if (cyc.getGroup()) |g|
+                        try std.fmt.allocPrint(arena, "__cycle_{s}", .{g})
+                    else
+                        try arena.dupe(u8, "__cycle_default");
+                    defer arena.free(cycle_key);
+
+                    // Get current index
+                    const values = cyc.getValues();
+                    if (values.len == 0) continue;
+
+                    const idx = if (ctx.get(cycle_key)) |v|
+                        @as(usize, @intFromFloat(try v.toNumber()))
+                    else
+                        @as(usize, 0);
+
+                    // Output current value
+                    const value = try ctx.evaluate(values[idx % values.len]);
+                    const str = try value.toString(arena);
+                    try output.appendSlice(arena, str);
+
+                    // Increment for next use
+                    try ctx.set(cycle_key, Value{ .number = @as(f64, @floatFromInt((idx + 1) % values.len)) });
+                },
             }
         }
 
@@ -1104,6 +1513,7 @@ pub const Template = struct {
         const string_filters = @import("filters/string.zig");
         const array_filters = @import("filters/array.zig");
         const general_filters = @import("filters/general.zig");
+        const math_filters = @import("filters/math.zig");
 
         const filter_type = FilterType.fromName(filter.name);
 
@@ -1140,6 +1550,81 @@ pub const Template = struct {
                 return try value.clone(allocator);
             },
 
+            .append => {
+                if (filter.args.len >= 1) {
+                    const suffix_val = try ctx.evaluate(filter.args[0]);
+                    const suffix = try suffix_val.toString(allocator);
+                    defer allocator.free(suffix);
+                    return try string_filters.append(allocator, value, suffix);
+                }
+                return try value.clone(allocator);
+            },
+
+            .prepend => {
+                if (filter.args.len >= 1) {
+                    const prefix_val = try ctx.evaluate(filter.args[0]);
+                    const prefix = try prefix_val.toString(allocator);
+                    defer allocator.free(prefix);
+                    return try string_filters.prepend(allocator, value, prefix);
+                }
+                return try value.clone(allocator);
+            },
+
+            .remove => {
+                if (filter.args.len >= 1) {
+                    const needle_val = try ctx.evaluate(filter.args[0]);
+                    const needle = try needle_val.toString(allocator);
+                    defer allocator.free(needle);
+                    return try string_filters.remove(allocator, value, needle);
+                }
+                return try value.clone(allocator);
+            },
+
+            .remove_first => {
+                if (filter.args.len >= 1) {
+                    const needle_val = try ctx.evaluate(filter.args[0]);
+                    const needle = try needle_val.toString(allocator);
+                    defer allocator.free(needle);
+                    return try string_filters.remove_first(allocator, value, needle);
+                }
+                return try value.clone(allocator);
+            },
+
+            .truncate => {
+                if (filter.args.len >= 1) {
+                    const length_val = try ctx.evaluate(filter.args[0]);
+                    const length = @as(usize, @intFromFloat(try length_val.toNumber()));
+                    const ellipsis = if (filter.args.len >= 2) blk: {
+                        const e_val = try ctx.evaluate(filter.args[1]);
+                        break :blk try e_val.toString(allocator);
+                    } else try allocator.dupe(u8, "...");
+                    defer allocator.free(ellipsis);
+                    return try string_filters.truncate(allocator, value, length, ellipsis);
+                }
+                return try value.clone(allocator);
+            },
+
+            .truncatewords => {
+                if (filter.args.len >= 1) {
+                    const count_val = try ctx.evaluate(filter.args[0]);
+                    const count = @as(usize, @intFromFloat(try count_val.toNumber()));
+                    const ellipsis = if (filter.args.len >= 2) blk: {
+                        const e_val = try ctx.evaluate(filter.args[1]);
+                        break :blk try e_val.toString(allocator);
+                    } else try allocator.dupe(u8, "...");
+                    defer allocator.free(ellipsis);
+                    return try string_filters.truncatewords(allocator, value, count, ellipsis);
+                }
+                return try value.clone(allocator);
+            },
+
+            .strip_html => return try string_filters.strip_html(allocator, value),
+            .strip_newlines => return try string_filters.strip_newlines(allocator, value),
+            .newline_to_br => return try string_filters.newline_to_br(allocator, value),
+            .escape => return try string_filters.escape(allocator, value),
+            .url_encode => return try string_filters.url_encode(allocator, value),
+            .url_decode => return try string_filters.url_decode(allocator, value),
+
             // Array filters
             .join => {
                 if (filter.args.len >= 1) {
@@ -1173,6 +1658,54 @@ pub const Template = struct {
                 return try value.clone(allocator);
             },
 
+            .first => return try array_filters.first(allocator, value),
+            .last => return try array_filters.last(allocator, value),
+
+            .map => {
+                if (filter.args.len >= 1) {
+                    const prop_val = try ctx.evaluate(filter.args[0]);
+                    const prop = try prop_val.toString(allocator);
+                    defer allocator.free(prop);
+                    return try array_filters.map(allocator, value, prop);
+                }
+                return try value.clone(allocator);
+            },
+
+            .where => {
+                if (filter.args.len >= 1) {
+                    const prop_val = try ctx.evaluate(filter.args[0]);
+                    const prop = try prop_val.toString(allocator);
+                    defer allocator.free(prop);
+                    const match_val = if (filter.args.len >= 2) try ctx.evaluate(filter.args[1]) else null;
+                    return try array_filters.where(allocator, value, prop, match_val);
+                }
+                return try value.clone(allocator);
+            },
+
+            .concat => {
+                if (filter.args.len >= 1) {
+                    const other = try ctx.evaluate(filter.args[0]);
+                    return try array_filters.concat(allocator, value, other);
+                }
+                return try value.clone(allocator);
+            },
+
+            .compact => return try array_filters.compact(allocator, value),
+            .uniq => return try array_filters.uniq(allocator, value),
+
+            .slice => {
+                if (filter.args.len >= 1) {
+                    const start_val = try ctx.evaluate(filter.args[0]);
+                    const start = @as(i64, @intFromFloat(try start_val.toNumber()));
+                    const length = if (filter.args.len >= 2) blk: {
+                        const len_val = try ctx.evaluate(filter.args[1]);
+                        break :blk @as(usize, @intFromFloat(try len_val.toNumber()));
+                    } else null;
+                    return try array_filters.slice(allocator, value, start, length);
+                }
+                return try value.clone(allocator);
+            },
+
             // General filters
             .default => {
                 if (filter.args.len >= 1) {
@@ -1196,6 +1729,76 @@ pub const Template = struct {
 
             .date_to_string => return try general_filters.date_to_string(allocator, value),
             .date_to_long_string => return try general_filters.date_to_long_string(allocator, value),
+
+            // Math filters
+            .plus => {
+                if (filter.args.len >= 1) {
+                    const operand = try (try ctx.evaluate(filter.args[0])).toNumber();
+                    return try math_filters.plus(allocator, value, operand);
+                }
+                return try value.clone(allocator);
+            },
+
+            .minus => {
+                if (filter.args.len >= 1) {
+                    const operand = try (try ctx.evaluate(filter.args[0])).toNumber();
+                    return try math_filters.minus(allocator, value, operand);
+                }
+                return try value.clone(allocator);
+            },
+
+            .times => {
+                if (filter.args.len >= 1) {
+                    const operand = try (try ctx.evaluate(filter.args[0])).toNumber();
+                    return try math_filters.times(allocator, value, operand);
+                }
+                return try value.clone(allocator);
+            },
+
+            .divided_by => {
+                if (filter.args.len >= 1) {
+                    const operand = try (try ctx.evaluate(filter.args[0])).toNumber();
+                    return try math_filters.divided_by(allocator, value, operand);
+                }
+                return try value.clone(allocator);
+            },
+
+            .@"modulo" => {
+                if (filter.args.len >= 1) {
+                    const operand = try (try ctx.evaluate(filter.args[0])).toNumber();
+                    return try math_filters.modulo(allocator, value, operand);
+                }
+                return try value.clone(allocator);
+            },
+
+            .abs => return try math_filters.abs(allocator, value),
+            .ceil => return try math_filters.ceil(allocator, value),
+            .floor => return try math_filters.floor(allocator, value),
+
+            .round => {
+                if (filter.args.len >= 1) {
+                    const decimals_val = try ctx.evaluate(filter.args[0]);
+                    const decimals = @as(usize, @intFromFloat(try decimals_val.toNumber()));
+                    return try math_filters.round(allocator, value, decimals);
+                }
+                return try math_filters.round(allocator, value, null);
+            },
+
+            .at_least => {
+                if (filter.args.len >= 1) {
+                    const minimum = try (try ctx.evaluate(filter.args[0])).toNumber();
+                    return try math_filters.at_least(allocator, value, minimum);
+                }
+                return try value.clone(allocator);
+            },
+
+            .at_most => {
+                if (filter.args.len >= 1) {
+                    const maximum = try (try ctx.evaluate(filter.args[0])).toNumber();
+                    return try math_filters.at_most(allocator, value, maximum);
+                }
+                return try value.clone(allocator);
+            },
 
             // Unknown filter - check custom filters
             .unknown => {

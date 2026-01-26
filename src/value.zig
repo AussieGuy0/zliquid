@@ -64,7 +64,34 @@ pub const Value = union(enum) {
 
                 break :blk result;
             },
-            .object => try allocator.dupe(u8, ""), // Objects can't be rendered directly
+            .object => |obj| blk: {
+                // Render object in Ruby inspect format: {"key"=>value}
+                var result = std.ArrayListUnmanaged(u8){};
+                defer result.deinit(allocator);
+
+                try result.append(allocator, '{');
+                var first_entry = true;
+                var it = obj.iterator();
+                while (it.next()) |entry| {
+                    if (!first_entry) {
+                        try result.appendSlice(allocator, ", ");
+                    }
+                    first_entry = false;
+
+                    // Key with quotes
+                    try result.append(allocator, '"');
+                    try result.appendSlice(allocator, entry.key_ptr.*);
+                    try result.appendSlice(allocator, "\"=>");
+
+                    // Value
+                    const val_str = try entry.value_ptr.*.toString(allocator);
+                    defer allocator.free(val_str);
+                    try result.appendSlice(allocator, val_str);
+                }
+                try result.append(allocator, '}');
+
+                break :blk try result.toOwnedSlice(allocator);
+            },
         };
     }
 

@@ -1,0 +1,143 @@
+# frozen_string_literal: true
+
+# Liquid Spec Adapter for zliquid (Zig implementation)
+#
+# This adapter bridges liquid-spec to zliquid by calling the zliquid CLI.
+# Run with: liquid-spec run zliquid_adapter.rb
+
+require "json"
+require "open3"
+require "tempfile"
+require "set"
+
+# Path to the zliquid executable
+ZLIQUID_BIN = File.expand_path("zig-out/bin/zig", __dir__)
+
+LiquidSpec.setup do |ctx|
+  # Load liquid gem (required by liquid-spec for reference implementation)
+  require "liquid"
+
+  # Verify zliquid binary exists
+  unless File.executable?(ZLIQUID_BIN)
+    raise "zliquid binary not found at #{ZLIQUID_BIN}. Run 'zig build' first."
+  end
+  ctx[:zliquid_bin] = ZLIQUID_BIN
+end
+
+# Debug flag - set to true to enable debug output
+DEBUG = ENV['ZLIQUID_DEBUG'] == '1'
+
+LiquidSpec.configure do |config|
+  # Start with basics suite - essential Liquid features
+  config.suite = :liquid_ruby
+
+  # Optional: uncomment to filter to specific tests
+  # config.filter = /assign/
+end
+
+# Compile step: store the template source in context
+# (zliquid doesn't have a separate compile step from Ruby)
+LiquidSpec.compile do |ctx, source, parse_options|
+  if DEBUG
+    File.open("/tmp/zliquid_debug.log", "a") do |f|
+      f.puts "=== Compile ==="
+      f.puts "Source: #{source.inspect}"
+      f.puts "Options: #{parse_options.inspect}"
+    end
+  end
+  # Store source in context for render step
+  ctx[:template_source] = source
+end
+
+# Convert a value to JSON-safe form, handling Drops and other Ruby objects
+def to_json_safe(value, seen = Set.new)
+  # Prevent infinite recursion
+  obj_id = value.object_id
+  return nil if seen.include?(obj_id)
+  seen = seen + [obj_id]
+
+  case value
+  when NilClass, TrueClass, FalseClass, Numeric, String
+    value
+  when Hash
+    value.transform_values { |v| to_json_safe(v, seen) }
+  when Array
+    value.map { |v| to_json_safe(v, seen) }
+  when Liquid::Drop
+    # Drops can't be serialized - return nil
+    nil
+  else
+    # For other objects, try to convert to basic types
+    if value.respond_to?(:to_h)
+      to_json_safe(value.to_h, seen)
+    elsif value.respond_to?(:to_a)
+      to_json_safe(value.to_a, seen)
+    elsif value.respond_to?(:to_s)
+      value.to_s
+    else
+      nil
+    end
+  end
+end
+
+# Render step: call zliquid CLI
+LiquidSpec.render do |ctx, assigns, render_options|
+  source = ctx[:template_source]
+
+  # Write template to temp file
+  template_file = Tempfile.new(["liquid_template", ".liquid"])
+  template_file.write(source)
+  template_file.close
+
+  # Convert assigns to JSON-safe values
+  safe_assigns = to_json_safe(assigns)
+
+  # Write context to temp file as JSON
+  context_file = Tempfile.new(["liquid_context", ".json"])
+  context_file.write(JSON.generate(safe_assigns))
+  context_file.close
+
+  if DEBUG
+    File.open("/tmp/zliquid_debug.log", "a") do |f|
+      f.puts "=== Render ==="
+      f.puts "Template source: #{source.inspect}"
+      f.puts "Assigns: #{assigns.inspect}"
+      f.puts "Safe assigns: #{safe_assigns.inspect}"
+      f.puts "JSON: #{JSON.generate(safe_assigns)}"
+      f.puts "Render options: #{render_options.inspect}"
+    end
+  end
+
+  begin
+    # Call zliquid render
+    stdout, stderr, status = Open3.capture3(
+      ctx[:zliquid_bin],
+      "render",
+      "--template", template_file.path,
+      "--context", context_file.path
+    )
+
+    if DEBUG
+      File.open("/tmp/zliquid_debug.log", "a") do |f|
+        f.puts "Stdout: #{stdout.inspect}"
+        f.puts "Stderr: #{stderr.inspect}"
+        f.puts "Exit code: #{status.exitstatus}"
+      end
+    end
+
+    if status.success?
+      stdout
+    else
+      # Return error message if render failed
+      if render_options[:strict_errors]
+        raise stderr.empty? ? "Render failed with exit code #{status.exitstatus}" : stderr
+      else
+        # In non-strict mode, return error inline (Liquid behavior)
+        stderr.empty? ? "" : "Liquid error: #{stderr.strip}"
+      end
+    end
+  ensure
+    template_file.unlink
+    context_file.unlink
+  end
+end
