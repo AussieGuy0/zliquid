@@ -147,6 +147,7 @@ pub fn lookupProperty(allocator: Allocator, item: Value, property: Value) Alloca
             if (std.mem.indexOf(u8, s, property.string) != null) return property;
             return Value{ .nil = {} };
         },
+        .self_drop => |drop| return drop.get(try toStr(allocator, property)),
         else => return null,
     }
 }

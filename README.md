@@ -161,6 +161,14 @@ counters and `break`/`continue`, while `render` sees only what is passed to it.
 From the command line, use `--partials <dir>` or `--partials-json <file>`
 (a JSON object of name to source).
 
+### `self`
+
+As in Ruby Liquid, `self` gives access to variables by name:
+`{{ self['product'] }}` or `{{ self[key] }}`. It sees variables assigned
+after it was taken, and loop variables. Passed to `render`
+(`{% render 'card', outer: self %}`), it still reads the caller's variables.
+An assigned `self` variable takes precedence.
+
 ## Errors
 
 By default a render error (such as `divided_by: 0`) fails the render, and

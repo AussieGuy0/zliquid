@@ -174,8 +174,15 @@ pub const Context = struct {
         return null;
     }
 
-    /// Get a variable (see the lookup order on `Context`).
+    /// Get a variable (see the lookup order on `Context`). `self`, unless a
+    /// variable of that name is set, is the context's `SelfDrop`.
     pub fn get(self: *const Context, key: []const u8) ?Value {
+        const found = self.find(key);
+        if (found == null and std.mem.eql(u8, key, "self")) return self.selfDrop();
+        return found;
+    }
+
+    fn find(self: *const Context, key: []const u8) ?Value {
         var i = self.scopes.items.len;
         while (i > 1) {
             i -= 1;
@@ -184,6 +191,16 @@ pub const Context = struct {
         if (self.assigns.get(key)) |value| return value;
         if (self.counters.get(key)) |n| return Value{ .integer = n };
         return self.scopes.items[0].get(key);
+    }
+
+    /// A `self` value viewing this context. It must not outlive the context.
+    pub fn selfDrop(self: *const Context) Value {
+        return .{ .self_drop = .{ .context = self, .lookupFn = lookupSelf } };
+    }
+
+    fn lookupSelf(context: *const anyopaque, key: []const u8) ?Value {
+        const self: *const Context = @ptrCast(@alignCast(context));
+        return self.get(key);
     }
 
     /// Evaluate an expression to a value
@@ -312,6 +329,8 @@ pub const Context = struct {
                         }
                         return Value{ .nil = {} };
                     },
+                    // `self.x` is the variable `x` (even `size`, `first`, `last`).
+                    .self_drop => |drop| return try drop.get(prop_name).clone(self.allocator),
                     else => return Value{ .nil = {} },
                 }
             },

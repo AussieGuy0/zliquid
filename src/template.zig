@@ -2211,6 +2211,7 @@ fn expectRenderWithPartials(expected: []const u8, source: []const u8) !void {
     try partials.put("outer", "{% include 'product' %}");
     try partials.put("self", "{% include 'self' %}");
     try partials.put("snippets/item.liquid", "({{ item }})");
+    try partials.put("viewer", "{{ s.x }}/{{ self.x }}");
 
     var tmpl = Template.init(testing.allocator);
     defer tmpl.deinit();
@@ -2219,6 +2220,22 @@ fn expectRenderWithPartials(expected: []const u8, source: []const u8) !void {
     const output = try tmpl.render(testing.allocator, .{});
     defer testing.allocator.free(output);
     try testing.expectEqualStrings(expected, output);
+}
+
+test "self" {
+    try expectRender("v|v|Liquid::SelfDrop|0|", "{% assign k = 'v' %}{{ self['k'] }}|{{ self.k }}|{{ self }}|{{ self | size }}|{{ self | first }}");
+    // A live view: later assigns and loop variables are visible.
+    try expectRender("42", "{% assign s = self %}{% assign x = 42 %}{{ s.x }}");
+    try expectRender("12", "{% assign names = 'i,j' | split: ',' %}{% assign i = 1 %}{% assign j = 2 %}{% for n in names %}{{ self[n] }}{% endfor %}");
+    // `self.size` is the variable `size`; map looks up variables.
+    try expectRender("17|X", "{% assign size = 17 %}{{ self.size }}|{% assign x = 'X' %}{{ self | map: 'x' | join: ',' }}");
+    // An assigned `self` takes precedence.
+    try expectRender("mine", "{% assign self = 'mine' %}{{ self }}");
+    try expectRender("eq", "{% assign s = self %}{% if s == self %}eq{% endif %}");
+}
+
+test "self passed to render keeps its context" {
+    try expectRenderWithPartials("outer/inner", "{% assign x = 'outer' %}{% assign s = self %}{% render 'viewer', s: s, x: 'inner' %}");
 }
 
 fn expectRenderError(expected: anyerror, source: []const u8) !void {

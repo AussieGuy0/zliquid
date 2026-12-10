@@ -12,8 +12,28 @@ pub const Value = union(enum) {
     string: []const u8,
     array: []const Value,
     object: Object,
+    /// Liquid's `self`: a live view of the variables of the context that
+    /// created it (see `SelfDrop`).
+    self_drop: SelfDrop,
 
     pub const Object = ObjectMap;
+
+    /// Ruby Liquid's `SelfDrop`. `self.x` / `self['x']` look `x` up in the
+    /// context the drop came from at the time of the lookup, so it sees
+    /// variables assigned later and loop variables. Passed to `render`, it
+    /// still resolves against the original context. It has no size, first or
+    /// last of its own, and renders as "Liquid::SelfDrop".
+    pub const SelfDrop = struct {
+        context: *const anyopaque,
+        lookupFn: *const fn (context: *const anyopaque, key: []const u8) ?Value,
+
+        /// The variable `key` in the drop's context (borrowed), or nil.
+        pub fn get(self: SelfDrop, key: []const u8) Value {
+            return self.lookupFn(self.context, key) orelse .nil;
+        }
+
+        pub const name = "Liquid::SelfDrop";
+    };
 
     /// Convert value to boolean following Liquid truthiness rules:
     /// - false and nil are falsy
@@ -73,6 +93,7 @@ pub const Value = union(enum) {
             .float => |f| try writeFloat(w, f),
             .string => |s| try w.writeAll(s),
             .array, .object => try self.writeInspect(w),
+            .self_drop => try w.writeAll(SelfDrop.name),
         }
     }
 
@@ -136,6 +157,7 @@ pub const Value = union(enum) {
             .string => |s| std.mem.trim(u8, s, " \t\n\r\x0b\x0c").len == 0,
             .array => |arr| arr.len == 0,
             .object => |obj| obj.count() == 0,
+            .self_drop => false,
         };
     }
 
@@ -181,6 +203,8 @@ pub const Value = union(enum) {
             .bool => |a| a == other.bool,
             .integer, .float => unreachable,
             .string => |a| std.mem.eql(u8, a, other.string),
+            // Equal when they view the same context.
+            .self_drop => |a| a.context == other.self_drop.context,
             .array => |a| blk: {
                 const b = other.array;
                 if (a.len != b.len) break :blk false;
@@ -233,7 +257,7 @@ pub const Value = union(enum) {
     /// Clone a value using the provided allocator
     pub fn clone(self: Value, allocator: Allocator) !Value {
         return switch (self) {
-            .nil, .bool, .integer, .float => self,
+            .nil, .bool, .integer, .float, .self_drop => self,
             .string => |s| .{ .string = try allocator.dupe(u8, s) },
             .array => |arr| blk: {
                 var new_arr = try allocator.alloc(Value, arr.len);
