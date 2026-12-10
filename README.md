@@ -2,6 +2,9 @@
 
 A [Liquid template language](https://shopify.github.io/liquid/) implementation in Zig.
 
+It targets Liquid 5, and is checked against Shopify's
+[liquid-spec](https://github.com/Shopify/liquid-spec) conformance suite.
+
 ## Installation
 
 Add zliquid to your `build.zig.zon` dependencies:
@@ -38,8 +41,8 @@ Run tests:
 zig build test
 ```
 
-Also can run https://github.com/Shopify/liquid-spec tests against this repo,
-read ./liquid-specs/README.md for more info.
+To run the liquid-spec suite (pinned to liquid-spec 2.0.0 and liquid 5.14.1),
+see [liquid-specs/README.md](liquid-specs/README.md).
 
 ## Usage
 

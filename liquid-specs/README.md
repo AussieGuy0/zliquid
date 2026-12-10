@@ -2,6 +2,15 @@
 
 Test zliquid against [Shopify's liquid-spec](https://github.com/Shopify/liquid-spec) test suite.
 
+The Dockerfile pins liquid-spec to commit `84bf25e` (version 2.0.0) and the
+reference `liquid` gem to 5.14.1, so results are reproducible. To test against
+a newer liquid-spec, override the build args:
+
+```bash
+docker build -f liquid-specs/Dockerfile -t zliquid-test \
+  --build-arg LIQUID_SPEC_COMMIT=<sha> --build-arg LIQUID_VERSION=<version> .
+```
+
 ## Quick Start
 
 ```bash
