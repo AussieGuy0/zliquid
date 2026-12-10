@@ -86,38 +86,24 @@ pub fn replace(allocator: Allocator, value: Value, from: []const u8, to: []const
     const str = try value.toString(allocator);
     defer allocator.free(str);
 
-    // Count occurrences
-    var count: usize = 0;
-    var pos: usize = 0;
-    while (pos < str.len) {
-        if (std.mem.startsWith(u8, str[pos..], from)) {
-            count += 1;
-            pos += from.len;
-        } else {
-            pos += 1;
+    if (from.len == 0) {
+        // Like Ruby's `gsub("", to)`: an empty pattern matches before every
+        // character and at the end, so `to` is inserted at each of those positions.
+        var result = std.ArrayList(u8).empty;
+        errdefer result.deinit(allocator);
+        var i: usize = 0;
+        while (i < str.len) {
+            const char_len = std.unicode.utf8ByteSequenceLength(str[i]) catch 1;
+            const next = @min(i + char_len, str.len);
+            try result.appendSlice(allocator, to);
+            try result.appendSlice(allocator, str[i..next]);
+            i = next;
         }
+        try result.appendSlice(allocator, to);
+        return Value{ .string = try result.toOwnedSlice(allocator) };
     }
 
-    // Allocate result
-    const new_len = str.len - (count * from.len) + (count * to.len);
-    const result = try allocator.alloc(u8, new_len);
-
-    // Perform replacement
-    var src_pos: usize = 0;
-    var dst_pos: usize = 0;
-    while (src_pos < str.len) {
-        if (std.mem.startsWith(u8, str[src_pos..], from)) {
-            @memcpy(result[dst_pos .. dst_pos + to.len], to);
-            src_pos += from.len;
-            dst_pos += to.len;
-        } else {
-            result[dst_pos] = str[src_pos];
-            src_pos += 1;
-            dst_pos += 1;
-        }
-    }
-
-    return Value{ .string = result };
+    return Value{ .string = try std.mem.replaceOwned(u8, allocator, str, from, to) };
 }
 
 /// Split string into array
@@ -450,6 +436,23 @@ test "replace filter" {
 
     try testing.expect(result == .string);
     try testing.expectEqualStrings("hello zig", result.string);
+}
+
+test "replace filter with empty search inserts between characters" {
+    const str = try testing.allocator.dupe(u8, "hi");
+    defer testing.allocator.free(str);
+
+    var result = try replace(testing.allocator, Value{ .string = str }, "", "x");
+    defer result.deinit(testing.allocator);
+    try testing.expectEqualStrings("xhxix", result.string);
+
+    var empty_result = try replace(testing.allocator, Value{ .string = "" }, "", "x");
+    defer empty_result.deinit(testing.allocator);
+    try testing.expectEqualStrings("x", empty_result.string);
+
+    var removed = try remove(testing.allocator, Value{ .string = str }, "");
+    defer removed.deinit(testing.allocator);
+    try testing.expectEqualStrings("hi", removed.string);
 }
 
 test "split filter" {

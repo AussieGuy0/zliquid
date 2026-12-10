@@ -156,6 +156,11 @@ pub const Context = struct {
                 // Property access: value.property
                 switch (value) {
                     .object => |obj| {
+                        // A real key takes precedence over the special properties below
+                        // (e.g. `forloop.first`), as in Ruby Liquid.
+                        if (obj.get(prop_name)) |prop_value| {
+                            return try prop_value.clone(self.allocator);
+                        }
                         // Special properties for hashes
                         if (std.mem.eql(u8, prop_name, "size")) {
                             return Value{ .number = @as(f64, @floatFromInt(obj.count())) };
@@ -175,9 +180,6 @@ pub const Context = struct {
                         }
                         if (std.mem.eql(u8, prop_name, "last")) {
                             return Value{ .string = try self.allocator.dupe(u8, "") };
-                        }
-                        if (obj.get(prop_name)) |prop_value| {
-                            return try prop_value.clone(self.allocator);
                         }
                         return Value{ .nil = {} };
                     },
@@ -237,16 +239,13 @@ pub const Context = struct {
         // Evaluate left expression
         const left_value = try self.evaluate(condition.left);
 
-        // If no operator, just check truthiness
-        if (condition.operator == null) {
-            return left_value.isTruthy();
-        }
-
-        // Evaluate right expression
-        const right_value = try self.evaluate(condition.right.?);
-
-        // Compare based on operator
         const result = blk: {
+            // If no operator, just check truthiness
+            if (condition.operator == null) break :blk left_value.isTruthy();
+
+            // Evaluate right expression
+            const right_value = try self.evaluate(condition.right.?);
+
             if (std.mem.eql(u8, condition.operator.?, "==")) {
                 break :blk left_value.equals(right_value);
             } else if (std.mem.eql(u8, condition.operator.?, "!=") or std.mem.eql(u8, condition.operator.?, "<>")) {

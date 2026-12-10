@@ -2051,3 +2051,38 @@ test "Template - sort filter with property" {
     // Should be sorted by date: 2024-01-15, 2024-02-20, 2024-03-01
     try testing.expectEqualStrings("Second,Third,First,", output);
 }
+
+fn expectRender(expected: []const u8, source: []const u8) !void {
+    var tmpl = Template.init(testing.allocator);
+    defer tmpl.deinit();
+    try tmpl.parse(source);
+    const output = try tmpl.render(testing.allocator, .{});
+    defer testing.allocator.free(output);
+    try testing.expectEqualStrings(expected, output);
+}
+
+test "Template - and/or conditions" {
+    try expectRender("", "{% if true and false %}Y{% endif %}");
+    try expectRender("Y", "{% if true and true %}Y{% endif %}");
+    try expectRender("Y", "{% if false or false or true %}Y{% endif %}");
+    try expectRender("", "{% if 1 == 1 and 2 == 3 %}Y{% endif %}");
+    try expectRender("Y", "{% if 1 == 2 or 2 == 2 %}Y{% endif %}");
+    // Right-associative, as in Ruby Liquid: `a and b or c` is `a and (b or c)`.
+    try expectRender("", "{% if false and false or true %}Y{% endif %}");
+    try expectRender("Y", "{% if true or false and false %}Y{% endif %}");
+    try expectRender("N", "{% unless true and true %}U{% else %}N{% endunless %}");
+    try expectRender("B", "{% if false %}A{% elsif false or true %}B{% endif %}");
+}
+
+test "Template - forloop.first and forloop.last" {
+    try expectRender(
+        "[123]",
+        "{% for i in (1..3) %}{% if forloop.first %}[{% endif %}{{ i }}{% if forloop.last %}]{% endif %}{% endfor %}",
+    );
+    try expectRender("truefalsefalse", "{% for i in (1..3) %}{{ forloop.first }}{% endfor %}");
+}
+
+test "Template - replace with empty search does not hang" {
+    try expectRender("xhxix", "{{ 'hi' | replace: '', 'x' }}");
+    try expectRender("hi", "{{ 'hi' | remove: '' }}");
+}

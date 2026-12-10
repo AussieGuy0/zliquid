@@ -171,30 +171,37 @@ pub const Parser = struct {
     pub fn parseCondition(self: *Parser) ParserError!Condition {
         const left = try self.parseExpression();
 
-        // Check for comparison operator
-        if (self.pos < self.tokens.len and self.tokens[self.pos].type == .comparison) {
-            const op = try self.allocator.dupe(u8, self.tokens[self.pos].value);
-            self.pos += 1;
-
-            const right = try self.parseExpression();
-
-            return Condition{
-                .left = left,
-                .operator = op,
-                .right = right,
-                .next = null,
-                .is_or = false,
-            };
-        }
-
-        // No operator - just truthiness check
-        return Condition{
+        var condition = Condition{
             .left = left,
-            .operator = null,
+            .operator = null, // null means a plain truthiness check
             .right = null,
             .next = null,
             .is_or = false,
         };
+
+        // Check for comparison operator
+        if (self.pos < self.tokens.len and self.tokens[self.pos].type == .comparison) {
+            condition.operator = try self.allocator.dupe(u8, self.tokens[self.pos].value);
+            self.pos += 1;
+            condition.right = try self.parseExpression();
+        }
+
+        // Chain `and` / `or`. The rest of the expression is parsed recursively, which
+        // makes the chain right-associative like Ruby Liquid: `a and b or c` is
+        // evaluated as `a and (b or c)`.
+        if (self.pos < self.tokens.len and self.tokens[self.pos].type == .identifier) {
+            const keyword = self.tokens[self.pos].value;
+            const is_or = std.mem.eql(u8, keyword, "or");
+            if (is_or or std.mem.eql(u8, keyword, "and")) {
+                self.pos += 1;
+                const next = try self.allocator.create(Condition);
+                next.* = try self.parseCondition();
+                condition.next = next;
+                condition.is_or = is_or;
+            }
+        }
+
+        return condition;
     }
 
     /// Parse filters: | upcase | replace: 'a', 'b'
