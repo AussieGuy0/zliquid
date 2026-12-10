@@ -126,23 +126,25 @@ pub const Value = union(enum) {
         };
     }
 
-    /// Check if value is "blank" (nil, empty string, or empty array)
+    /// Liquid's `blank`: nil, false, whitespace-only strings, and empty
+    /// arrays and hashes.
     pub fn isBlank(self: Value) bool {
         return switch (self) {
             .nil => true,
-            .string => |s| s.len == 0,
+            .bool => |b| !b,
+            .integer, .float => false,
+            .string => |s| std.mem.trim(u8, s, " \t\n\r\x0b\x0c").len == 0,
             .array => |arr| arr.len == 0,
-            else => false,
+            .object => |obj| obj.count() == 0,
         };
     }
 
-    /// Check if value is "empty" (nil, false, empty string, or empty array)
+    /// Liquid's `empty`: an empty string, array or hash (nil is not empty).
     pub fn isEmpty(self: Value) bool {
         return switch (self) {
-            .nil => true,
-            .bool => |b| !b,
             .string => |s| s.len == 0,
             .array => |arr| arr.len == 0,
+            .object => |obj| obj.count() == 0,
             else => false,
         };
     }
@@ -693,14 +695,18 @@ test "Value.toNumeric - follows Liquid's to_number" {
 test "Value.isBlank and isEmpty" {
     try testing.expect(nil_value.isBlank());
     try testing.expect((Value{ .string = "" }).isBlank());
-    try testing.expect(!(Value{ .string = "  " }).isBlank()); // Whitespace is not blank
-
-    const empty_arr: []const Value = &[_]Value{};
+    try testing.expect((Value{ .string = " \n\t" }).isBlank());
+    try testing.expect(!(Value{ .string = " x " }).isBlank());
+    try testing.expect((Value{ .bool = false }).isBlank());
+    try testing.expect(!(Value{ .integer = 0 }).isBlank());
+    const empty_arr: []Value = &.{};
     try testing.expect((Value{ .array = empty_arr }).isBlank());
 
-    try testing.expect(nil_value.isEmpty());
-    try testing.expect((Value{ .bool = false }).isEmpty());
-    try testing.expect(!(Value{ .bool = true }).isEmpty());
+    try testing.expect(!nil_value.isEmpty());
+    try testing.expect(!(Value{ .bool = false }).isEmpty());
+    try testing.expect(!(Value{ .string = " " }).isEmpty());
+    try testing.expect((Value{ .string = "" }).isEmpty());
+    try testing.expect((Value{ .array = empty_arr }).isEmpty());
 }
 
 test "Value.size" {

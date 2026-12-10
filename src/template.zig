@@ -19,7 +19,8 @@ const UnlessTag = @import("tags/unless.zig").Unless;
 const CaseTag = @import("tags/case.zig").Case;
 const WhenBranch = @import("tags/case.zig").WhenBranch;
 const ForTag = @import("tags/for.zig").For;
-const ForParams = @import("tags/for.zig").ForParams;
+const for_tag = @import("tags/for.zig");
+const common = @import("filters/common.zig");
 const ForloopVar = @import("tags/for.zig").ForloopVar;
 const Break = @import("tags/break.zig").Break;
 const Continue = @import("tags/continue.zig").Continue;
@@ -63,6 +64,8 @@ pub const Node = union(enum) {
     tablerow: TableRow(Node),
     /// A sequence of nodes, e.g. the tags of a `{% liquid %}` tag.
     block: []Node,
+    /// `{% ifchanged %}...{% endifchanged %}`
+    ifchanged: []Node,
 
     pub fn deinit(self: Node, allocator: Allocator) void {
         switch (self) {
@@ -82,7 +85,7 @@ pub const Node = union(enum) {
             .decrement => |dec| dec.deinit(allocator),
             .cycle => |cyc| cyc.deinit(allocator),
             .tablerow => |t| t.deinit(allocator),
-            .block => |nodes| {
+            .block, .ifchanged => |nodes| {
                 for (nodes) |n| n.deinit(allocator);
                 allocator.free(nodes);
             },
@@ -437,6 +440,12 @@ pub const Template = struct {
             return try self.parseLiquidTag(arena, trimmed[6..]);
         } else if (std.mem.eql(u8, tag_name, "tablerow")) {
             return try self.parseTablerow(arena, tokens, index);
+        } else if (std.mem.eql(u8, tag_name, "ifchanged")) {
+            index.* += 1;
+            const stop_tags = [_][]const u8{"endifchanged"};
+            const body = try self.parseNodesUntil(arena, tokens, index, &stop_tags);
+            if (index.* < tokens.len and tokens[index.*].type == .tag_start) index.* += 1;
+            return Node{ .ifchanged = body };
         }
 
         // Unknown tag - skip it
@@ -571,14 +580,18 @@ pub const Template = struct {
             }
         }
 
-        return Node{
-            .if_block = IfTag(Node){
-                .condition = condition,
-                .then_nodes = then_nodes,
-                .elsif_branches = try elsif_list.toOwnedSlice(arena),
-                .else_nodes = else_nodes,
-            },
+        var if_block = IfTag(Node){
+            .condition = condition,
+            .then_nodes = then_nodes,
+            .elsif_branches = try elsif_list.toOwnedSlice(arena),
+            .else_nodes = else_nodes,
         };
+        if (isBlankNode(.{ .if_block = if_block })) {
+            if_block.then_nodes = removeText(if_block.then_nodes);
+            for (if_block.elsif_branches) |*branch| branch.nodes = removeText(branch.nodes);
+            if (if_block.else_nodes) |nodes| if_block.else_nodes = removeText(nodes);
+        }
+        return Node{ .if_block = if_block };
     }
 
     /// Parse an unless block: {% unless cond %}...{% else %}...{% endunless %}
@@ -616,240 +629,209 @@ pub const Template = struct {
             }
         }
 
-        return Node{
-            .unless_block = UnlessTag(Node){
-                .condition = condition,
-                .unless_nodes = unless_nodes,
-                .else_nodes = else_nodes,
-            },
+        var unless_block = UnlessTag(Node){
+            .condition = condition,
+            .unless_nodes = unless_nodes,
+            .else_nodes = else_nodes,
         };
+        if (isBlankNode(.{ .unless_block = unless_block })) {
+            unless_block.unless_nodes = removeText(unless_block.unless_nodes);
+            if (unless_block.else_nodes) |nodes| unless_block.else_nodes = removeText(nodes);
+        }
+        return Node{ .unless_block = unless_block };
     }
 
-    /// Parse a case block: {% case expr %}{% when val1 %}...{% when val2 %}...{% else %}...{% endcase %}
+    /// Parse `{% case x %}{% when a, b or c %}...{% else %}...{% endcase %}`.
     fn parseCaseBlock(self: *Template, arena: Allocator, tokens: []const Token, index: *usize) ParseError!?Node {
-        // Parse the case expression
-        const case_token = tokens[index.*];
+        const case_content = std.mem.trim(u8, tokens[index.*].content, " \t\r\n");
         index.* += 1; // Consume "case" tag
+        const case_expr = try parseExpressionString(arena, case_content["case".len..]);
 
-        const case_content = std.mem.trim(u8, case_token.content, " \t\r\n");
-        const expr_str = case_content[4..]; // Skip "case"
+        // Anything between `case` and the first `when` is ignored.
+        const stop_tags = [_][]const u8{ "when", "else", "endcase" };
+        _ = try self.parseNodesUntil(arena, tokens, index, &stop_tags);
 
-        // Parse the expression
-        const expr_tokens = try Lexer.tokenize(std.mem.trim(u8, expr_str, " \t\r\n"), arena);
-        defer {
-            for (expr_tokens) |t| {
-                switch (t.type) {
-                    .identifier, .number, .string, .comparison => arena.free(t.value),
-                    else => {},
-                }
-            }
-            arena.free(expr_tokens);
-        }
-
-        var parser = Parser.init(arena, expr_tokens);
-        const case_expr = try parser.parseExpression();
-
-        // Parse when branches
-        var when_list = std.ArrayList(WhenBranch(Node)).empty;
-
-        while (index.* < tokens.len) {
-            const tag_name = try self.getTagName(arena, tokens[index.*].content);
+        var branches = std.ArrayList(CaseTag(Node).Branch).empty;
+        while (index.* < tokens.len and tokens[index.*].type == .tag_start) {
+            const content = std.mem.trim(u8, tokens[index.*].content, " \t\r\n");
+            const tag_name = try self.getTagName(arena, content);
+            index.* += 1;
+            if (std.mem.eql(u8, tag_name, "endcase")) break;
 
             if (std.mem.eql(u8, tag_name, "when")) {
-                // Parse when value
-                const when_token = tokens[index.*];
-                index.* += 1; // Consume "when" tag
-
-                const when_content = std.mem.trim(u8, when_token.content, " \t\r\n");
-                const when_value_str = when_content[4..]; // Skip "when"
-
-                // Parse the when value expression
-                const when_tokens = try Lexer.tokenize(std.mem.trim(u8, when_value_str, " \t\r\n"), arena);
-                defer {
-                    for (when_tokens) |t| {
-                        switch (t.type) {
-                            .identifier, .number, .string, .comparison => arena.free(t.value),
-                            else => {},
-                        }
-                    }
-                    arena.free(when_tokens);
-                }
-
-                var when_parser = Parser.init(arena, when_tokens);
-                const when_value = try when_parser.parseExpression();
-
-                // Parse nodes until next "when", "else", or "endcase"
-                const stop_tags = [_][]const u8{ "when", "else", "endcase" };
-                const when_nodes = try self.parseNodesUntil(arena, tokens, index, &stop_tags);
-
-                try when_list.append(arena, WhenBranch(Node){
-                    .value = when_value,
-                    .nodes = when_nodes,
-                });
-            } else if (std.mem.eql(u8, tag_name, "else")) {
-                break; // Exit to handle else below
-            } else if (std.mem.eql(u8, tag_name, "endcase")) {
-                break; // Exit to handle endcase below
+                const values = try parseWhenValues(arena, content["when".len..]);
+                const nodes = try self.parseNodesUntil(arena, tokens, index, &stop_tags);
+                try branches.append(arena, .{ .when = .{ .values = values, .nodes = nodes } });
             } else {
-                // Unexpected tag
-                index.* += 1;
+                try branches.append(arena, .{ .@"else" = try self.parseNodesUntil(arena, tokens, index, &stop_tags) });
             }
         }
 
-        // Parse optional else branch
-        var else_nodes: ?[]Node = null;
-        if (index.* < tokens.len) {
-            const next_tag = try self.getTagName(arena, tokens[index.*].content);
-            if (std.mem.eql(u8, next_tag, "else")) {
-                index.* += 1; // Consume "else" tag
-
-                // Parse nodes until "endcase"
-                const end_tags = [_][]const u8{"endcase"};
-                else_nodes = try self.parseNodesUntil(arena, tokens, index, &end_tags);
-            }
-
-            // Consume "endcase" tag
-            if (index.* < tokens.len) {
-                const end_tag = try self.getTagName(arena, tokens[index.*].content);
-                if (std.mem.eql(u8, end_tag, "endcase")) {
-                    index.* += 1; // Consume "endcase"
-                }
-            }
+        const case_block = CaseTag(Node){
+            .expression = case_expr,
+            .branches = try branches.toOwnedSlice(arena),
+        };
+        if (isBlankNode(.{ .case_block = case_block })) {
+            for (case_block.branches) |*branch| switch (branch.*) {
+                .when => |*w| w.nodes = removeText(w.nodes),
+                .@"else" => |*nodes| nodes.* = removeText(nodes.*),
+            };
         }
+        return Node{ .case_block = case_block };
+    }
 
-        return Node{
-            .case_block = CaseTag(Node){
-                .expression = case_expr,
-                .when_branches = try when_list.toOwnedSlice(arena),
-                .else_nodes = else_nodes,
+    /// Parse the values of a `when`, separated by `,` or `or`.
+    fn parseWhenValues(arena: Allocator, markup: []const u8) ParseError![]Expression {
+        const lexed = try Lexer.tokenize(std.mem.trim(u8, markup, " \t\r\n"), arena);
+        var parser = Parser.init(arena, lexed);
+        var values = std.ArrayList(Expression).empty;
+        while (parser.pos < lexed.len and lexed[parser.pos].type != .end_of_string) {
+            try values.append(arena, try parser.parseExpression());
+            if (parser.look(.comma) or (parser.look(.identifier) and std.mem.eql(u8, lexed[parser.pos].value, "or"))) {
+                parser.pos += 1;
+            } else break;
+        }
+        return try values.toOwnedSlice(arena);
+    }
+
+    /// Parse a whole string as one expression.
+    fn parseExpressionString(arena: Allocator, src: []const u8) ParseError!Expression {
+        const lexed = try Lexer.tokenize(std.mem.trim(u8, src, " \t\r\n"), arena);
+        var parser = Parser.init(arena, lexed);
+        return try parser.parseExpression();
+    }
+
+    /// Ruby Liquid's `blank?` for a node: true if it renders nothing visible
+    /// (whitespace, assign, capture, comments, or blocks of such nodes).
+    fn isBlankNode(node: Node) bool {
+        return switch (node) {
+            .text => |text| std.mem.trim(u8, text, " \t\n\r\x0b\x0c").len == 0,
+            .assign, .capture, .comment => true,
+            .raw => |raw| raw.getContent().len == 0,
+            .if_block => |b| blk: {
+                if (!blankNodes(b.then_nodes)) break :blk false;
+                for (b.elsif_branches) |branch| if (!blankNodes(branch.nodes)) break :blk false;
+                break :blk if (b.else_nodes) |nodes| blankNodes(nodes) else true;
             },
+            .unless_block => |b| blankNodes(b.unless_nodes) and
+                (if (b.else_nodes) |nodes| blankNodes(nodes) else true),
+            .case_block => |b| blk: {
+                for (b.branches) |branch| switch (branch) {
+                    .when => |w| if (!blankNodes(w.nodes)) break :blk false,
+                    .@"else" => |nodes| if (!blankNodes(nodes)) break :blk false,
+                };
+                break :blk true;
+            },
+            .for_loop => |f| blankNodes(f.body_nodes) and
+                (if (f.else_nodes) |nodes| blankNodes(nodes) else true),
+            .tablerow => |t| blankNodes(t.body_nodes),
+            .block, .ifchanged => |nodes| blankNodes(nodes),
+            else => false,
         };
     }
 
-    /// Parse a for loop: {% for item in collection limit:5 offset:2 reversed %}
+    fn blankNodes(nodes: []const Node) bool {
+        for (nodes) |node| if (!isBlankNode(node)) return false;
+        return true;
+    }
+
+    /// Drop the text nodes of a blank block body, as Ruby Liquid does for
+    /// `if`, `unless`, `case` and `for`.
+    fn removeText(nodes: []Node) []Node {
+        var n: usize = 0;
+        for (nodes) |node| {
+            if (node == .text) continue;
+            nodes[n] = node;
+            n += 1;
+        }
+        return nodes[0..n];
+    }
+
+    /// Parse `{% for item in collection reversed limit: n offset: m %}`, where
+    /// the offset may be `continue`.
     fn parseForLoop(self: *Template, arena: Allocator, tokens: []const Token, index: *usize) ParseError!?Node {
-        const for_token = tokens[index.*];
+        const for_content = std.mem.trim(u8, tokens[index.*].content, " \t\r\n");
         index.* += 1; // Consume "for" tag
+        const markup = std.mem.trim(u8, for_content["for".len..], " \t\r\n");
 
-        const for_content = std.mem.trim(u8, for_token.content, " \t\r\n");
-        const content_after_for = std.mem.trim(u8, for_content[3..], " \t\r\n"); // Skip "for"
+        const in_pos = std.mem.indexOf(u8, markup, " in ") orelse return TemplateError.ParseError;
+        const variable_name = std.mem.trim(u8, markup[0..in_pos], " \t\r\n");
+        const rest = std.mem.trimStart(u8, markup[in_pos + 4 ..], " \t\r\n");
 
-        // Parse "variable in collection" part
-        const in_pos = std.mem.indexOf(u8, content_after_for, " in ") orelse {
-            return TemplateError.ParseError;
+        // The collection runs to the first whitespace outside parentheses and quotes.
+        var end: usize = 0;
+        var depth: usize = 0;
+        var quote: ?u8 = null;
+        while (end < rest.len) : (end += 1) {
+            const c = rest[end];
+            if (quote) |q| {
+                if (c == q) quote = null;
+            } else if (c == '"' or c == '\'') {
+                quote = c;
+            } else if (c == '(') {
+                depth += 1;
+            } else if (c == ')') {
+                depth -|= 1;
+            } else if (depth == 0 and std.ascii.isWhitespace(c)) break;
+        }
+        const collection_src = rest[0..end];
+
+        var for_loop = ForTag(Node){
+            .variable_name = try arena.dupe(u8, variable_name),
+            .collection = try parseExpressionString(arena, collection_src),
+            .name = try std.fmt.allocPrint(arena, "{s}-{s}", .{ variable_name, collection_src }),
+            .body_nodes = &.{},
+            .else_nodes = null,
         };
 
-        const variable_name = std.mem.trim(u8, content_after_for[0..in_pos], " \t\r\n");
-        const rest_after_in = std.mem.trim(u8, content_after_for[in_pos + 4 ..], " \t\r\n");
-
-        // Parse collection and parameters
-        // Format: "collection" or "collection limit:5 offset:2 reversed"
-        var collection_str = rest_after_in;
-        var params = ForParams{};
-
-        // Look for parameters (limit, offset, reversed)
-        // Handle formats: "limit:4", "limit: 4", "limit: 4, offset: 2"
-        if (std.mem.indexOf(u8, rest_after_in, " ")) |first_space| {
-            collection_str = std.mem.trim(u8, rest_after_in[0..first_space], " \t\r\n");
-            const params_str = std.mem.trim(u8, rest_after_in[first_space..], " \t\r\n");
-
-            // Remove commas and parse parameters
-            var i: usize = 0;
-            while (i < params_str.len) {
-                // Skip whitespace and commas
-                while (i < params_str.len and (params_str[i] == ' ' or params_str[i] == '\t' or params_str[i] == ',' or params_str[i] == '\r' or params_str[i] == '\n')) : (i += 1) {}
-
-                if (i >= params_str.len) break;
-
-                // Check for "reversed" keyword
-                if (std.mem.startsWith(u8, params_str[i..], "reversed")) {
-                    params.reversed = true;
-                    i += 8;
+        // Attributes: `reversed`, `limit: expr`, `offset: expr|continue`.
+        const attr_tokens = try Lexer.tokenize(rest[end..], arena);
+        var parser = Parser.init(arena, attr_tokens);
+        while (parser.pos < attr_tokens.len and attr_tokens[parser.pos].type != .end_of_string) {
+            if (parser.look(.identifier)) {
+                const word = attr_tokens[parser.pos].value;
+                if (std.mem.eql(u8, word, "reversed")) {
+                    for_loop.reversed = true;
+                    parser.pos += 1;
                     continue;
                 }
-
-                // Check for "limit:" or "limit :"
-                if (std.mem.startsWith(u8, params_str[i..], "limit")) {
-                    i += 5;
-                    // Skip optional whitespace and colon
-                    while (i < params_str.len and (params_str[i] == ' ' or params_str[i] == '\t' or params_str[i] == ':')) : (i += 1) {}
-                    // Parse the number
-                    const start = i;
-                    while (i < params_str.len and params_str[i] >= '0' and params_str[i] <= '9') : (i += 1) {}
-                    if (i > start) {
-                        params.limit = std.fmt.parseInt(usize, params_str[start..i], 10) catch null;
+                if (parser.lookAhead(.colon, 1)) {
+                    parser.pos += 2;
+                    if (std.mem.eql(u8, word, "limit")) {
+                        for_loop.limit = try parser.parseExpression();
+                    } else if (std.mem.eql(u8, word, "offset")) {
+                        if (parser.look(.identifier) and std.mem.eql(u8, attr_tokens[parser.pos].value, "continue")) {
+                            parser.pos += 1;
+                            for_loop.offset = .@"continue";
+                        } else {
+                            for_loop.offset = .{ .expr = try parser.parseExpression() };
+                        }
+                    } else {
+                        _ = try parser.parseExpression(); // Unknown attribute: ignored.
                     }
                     continue;
                 }
-
-                // Check for "offset:" or "offset :"
-                if (std.mem.startsWith(u8, params_str[i..], "offset")) {
-                    i += 6;
-                    // Skip optional whitespace and colon
-                    while (i < params_str.len and (params_str[i] == ' ' or params_str[i] == '\t' or params_str[i] == ':')) : (i += 1) {}
-                    // Parse the number
-                    const start = i;
-                    while (i < params_str.len and params_str[i] >= '0' and params_str[i] <= '9') : (i += 1) {}
-                    if (i > start) {
-                        params.offset = std.fmt.parseInt(usize, params_str[start..i], 10) catch 0;
-                    }
-                    continue;
-                }
-
-                // Skip unknown characters
-                i += 1;
             }
+            parser.pos += 1;
         }
 
-        // Parse collection expression
-        const coll_tokens = try Lexer.tokenize(collection_str, arena);
-        defer {
-            for (coll_tokens) |t| {
-                switch (t.type) {
-                    .identifier, .number, .string, .comparison => arena.free(t.value),
-                    else => {},
-                }
-            }
-            arena.free(coll_tokens);
-        }
-
-        var parser = Parser.init(arena, coll_tokens);
-        const collection_expr = try parser.parseExpression();
-
-        // Parse loop body until "else" or "endfor"
         const stop_tags = [_][]const u8{ "else", "endfor" };
-        const body_nodes = try self.parseNodesUntil(arena, tokens, index, &stop_tags);
-
-        // Parse optional else branch
-        var else_nodes: ?[]Node = null;
-        if (index.* < tokens.len) {
+        for_loop.body_nodes = try self.parseNodesUntil(arena, tokens, index, &stop_tags);
+        if (index.* < tokens.len and tokens[index.*].type == .tag_start) {
             const next_tag = try self.getTagName(arena, tokens[index.*].content);
+            index.* += 1; // Consume "else" or "endfor"
             if (std.mem.eql(u8, next_tag, "else")) {
-                index.* += 1; // Consume "else" tag
-
-                // Parse nodes until "endfor"
                 const end_tags = [_][]const u8{"endfor"};
-                else_nodes = try self.parseNodesUntil(arena, tokens, index, &end_tags);
-            }
-
-            // Consume "endfor" tag
-            if (index.* < tokens.len) {
-                const end_tag = try self.getTagName(arena, tokens[index.*].content);
-                if (std.mem.eql(u8, end_tag, "endfor")) {
-                    index.* += 1; // Consume "endfor"
-                }
+                for_loop.else_nodes = try self.parseNodesUntil(arena, tokens, index, &end_tags);
+                if (index.* < tokens.len and tokens[index.*].type == .tag_start) index.* += 1;
             }
         }
 
-        return Node{
-            .for_loop = ForTag(Node){
-                .variable_name = try arena.dupe(u8, variable_name),
-                .collection = collection_expr,
-                .params = params,
-                .body_nodes = body_nodes,
-                .else_nodes = else_nodes,
-            },
-        };
+        if (isBlankNode(.{ .for_loop = for_loop })) {
+            for_loop.body_nodes = removeText(for_loop.body_nodes);
+            if (for_loop.else_nodes) |nodes| for_loop.else_nodes = removeText(nodes);
+        }
+        return Node{ .for_loop = for_loop };
     }
 
     /// Parse a capture block: {% capture name %}...{% endcapture %}
@@ -1094,9 +1076,27 @@ pub const Template = struct {
                     }
                 },
                 .case_block => |case_block| {
-                    if (try case_block.execute(ctx)) |selected| {
-                        const interrupt = try self.renderNodes(arena, ctx, selected, output);
-                        if (interrupt != .none) return interrupt;
+                    // Every matching `when` renders; `else` only if none matched before it.
+                    const case_value = try ctx.evaluate(case_block.expression);
+                    var matched = false;
+                    for (case_block.branches) |branch| {
+                        const selected: ?[]const Node = switch (branch) {
+                            .when => |w| blk: {
+                                for (w.values) |value_expr| {
+                                    const when_value = try ctx.evaluate(value_expr);
+                                    if (Context.liquidEquals(case_block.expression, case_value, value_expr, when_value)) {
+                                        matched = true;
+                                        break :blk w.nodes;
+                                    }
+                                }
+                                break :blk null;
+                            },
+                            .@"else" => |else_nodes| if (matched) null else else_nodes,
+                        };
+                        if (selected) |branch_nodes| {
+                            const interrupt = try self.renderNodes(arena, ctx, branch_nodes, output);
+                            if (interrupt != .none) return interrupt;
+                        }
                     }
                 },
                 .for_loop => |for_loop| {
@@ -1106,6 +1106,19 @@ pub const Template = struct {
                 .tablerow => |tablerow| try self.renderTablerow(arena, ctx, tablerow, output),
                 .block => |block_nodes| {
                     const interrupt = try self.renderNodes(arena, ctx, block_nodes, output);
+                    if (interrupt != .none) return interrupt;
+                },
+                .ifchanged => |body| {
+                    // Output the body only if it differs from the last ifchanged output.
+                    var rendered = std.ArrayList(u8).empty;
+                    const interrupt = try self.renderNodes(arena, ctx, body, &rendered);
+                    const changed = if (ctx.ifchanged) |last| !std.mem.eql(u8, last, rendered.items) else true;
+                    if (changed) {
+                        try output.appendSlice(arena, rendered.items);
+                        const copy = try ctx.allocator.dupe(u8, rendered.items);
+                        if (ctx.ifchanged) |last| ctx.allocator.free(last);
+                        ctx.ifchanged = copy;
+                    }
                     if (interrupt != .none) return interrupt;
                 },
                 .break_node => return .break_loop,
@@ -1119,34 +1132,27 @@ pub const Template = struct {
                 .raw => |raw| try output.appendSlice(arena, raw.getContent()),
                 .comment => {},
                 .increment => |inc| {
-                    // Output the current value (starting at 0), then increment.
+                    // Counters are separate from assigned variables; they start at 0.
                     const var_name = inc.getVariableName();
-                    const current = try counterValue(ctx, var_name);
+                    const current = ctx.counters.get(var_name) orelse 0;
                     try output.print(arena, "{d}", .{current});
-                    try ctx.setGlobal(var_name, Value{ .integer = current + 1 });
+                    try ctx.putInt(&ctx.counters, var_name, current + 1);
                 },
                 .decrement => |dec| {
-                    // Decrement (starting at 0), then output the new value.
                     const var_name = dec.getVariableName();
-                    const new_val = try counterValue(ctx, var_name) - 1;
-                    try ctx.setGlobal(var_name, Value{ .integer = new_val });
+                    const new_val = (ctx.counters.get(var_name) orelse 0) - 1;
+                    try ctx.putInt(&ctx.counters, var_name, new_val);
                     try output.print(arena, "{d}", .{new_val});
                 },
                 .cycle => |cyc| {
                     const values = cyc.getValues();
                     if (values.len == 0) continue;
-
-                    // Each group (or the default group) keeps its own position.
-                    const cycle_key = if (cyc.getGroup()) |g|
-                        try std.fmt.allocPrint(arena, "__cycle_{s}", .{g})
-                    else
-                        try arena.dupe(u8, "__cycle_default");
-                    defer arena.free(cycle_key);
-
-                    const idx: usize = @intCast(@max(0, try counterValue(ctx, cycle_key)));
-                    const value = try ctx.evaluate(values[idx % values.len]);
+                    const key = try cycleKey(arena, cyc);
+                    const len: i64 = @intCast(values.len);
+                    const idx = @mod(ctx.registers.get(key) orelse 0, len);
+                    const value = try ctx.evaluate(values[@intCast(idx)]);
                     try output.appendSlice(arena, try value.toOutput(arena));
-                    try ctx.setGlobal(cycle_key, Value{ .integer = @intCast((idx + 1) % values.len) });
+                    try ctx.putInt(&ctx.registers, key, @mod(idx + 1, len));
                 },
             }
         }
@@ -1162,30 +1168,45 @@ pub const Template = struct {
         for_loop: ForTag(Node),
         output: *std.ArrayList(u8),
     ) anyerror!Interrupt {
-        const iter_info = switch (try for_loop.execute(ctx, arena)) {
-            .empty => |maybe_else| {
-                if (maybe_else) |else_nodes| return try self.renderNodes(arena, ctx, else_nodes, output);
-                return .none;
+        const collection = try ctx.evaluate(for_loop.collection);
+        const register = try std.fmt.allocPrint(arena, "for:{s}", .{for_loop.name});
+
+        const from: i64 = switch (for_loop.offset) {
+            .none => 0,
+            .@"continue" => ctx.registers.get(register) orelse 0,
+            .expr => |e| blk: {
+                const v = try ctx.evaluate(e);
+                break :blk if (v == .nil) 0 else try common.toInteger(v);
             },
-            .iterate => |info| info,
         };
-        defer arena.free(iter_info.items);
+        const to: ?i64 = if (for_loop.limit) |e| blk: {
+            const v = try ctx.evaluate(e);
+            break :blk if (v == .nil) null else (try common.toInteger(v)) +| from;
+        } else null;
+
+        const all_items = try for_tag.collectionItems(arena, collection);
+        var items = for_tag.sliceItems(collection, all_items, from, to);
+        if (for_loop.reversed) {
+            const reversed = try arena.dupe(Value, items);
+            std.mem.reverse(Value, reversed);
+            items = reversed;
+        }
+        try ctx.putInt(&ctx.registers, register, from +| @as(i64, @intCast(items.len)));
+
+        if (items.len == 0) {
+            if (for_loop.else_nodes) |else_nodes| return try self.renderNodes(arena, ctx, else_nodes, output);
+            return .none;
+        }
 
         // The enclosing loop's `forloop`, exposed as `forloop.parentloop`.
         const parentloop: ?Value = if (ctx.get("forloop")) |p| try p.clone(arena) else null;
 
-        const length = iter_info.end_index - iter_info.start_index;
-        var i: usize = 0;
-        while (i < length) : (i += 1) {
-            const actual_idx = if (iter_info.reversed)
-                iter_info.end_index - 1 - i
-            else
-                iter_info.start_index + i;
-
+        const length = items.len;
+        for (items, 0..) |item, i| {
             try ctx.push();
             defer ctx.pop();
 
-            try ctx.set(for_loop.getVariableName(), try iter_info.items[actual_idx].clone(arena));
+            try ctx.set(for_loop.variable_name, try item.clone(arena));
 
             const forloop_var = ForloopVar{
                 .index = i + 1,
@@ -1197,10 +1218,11 @@ pub const Template = struct {
                 .rindex0 = length - i - 1,
             };
             var forloop = try forloop_var.toValue(arena);
+            try forloop.object.put("name", .{ .string = for_loop.name });
             if (parentloop) |p| try forloop.object.put("parentloop", try p.clone(arena));
             try ctx.set("forloop", forloop);
 
-            switch (try self.renderNodes(arena, ctx, for_loop.getBodyNodes(), output)) {
+            switch (try self.renderNodes(arena, ctx, for_loop.body_nodes, output)) {
                 .none, .continue_loop => {},
                 .break_loop => break,
             }
@@ -1218,37 +1240,11 @@ pub const Template = struct {
     ) anyerror!void {
         const collection = try ctx.evaluate(tablerow.collection);
 
-        // Items as Ruby's `each` yields them: hashes give [key, value] pairs,
-        // a string is a single item, other scalars give nothing.
-        const all_items: []const Value = switch (collection) {
-            .nil => return,
-            .bool => |b| if (b) &.{} else return,
-            .array => |arr| arr,
-            .string => |str| if (str.len == 0) &.{} else try arena.dupe(Value, &.{collection}),
-            .object => |obj| blk: {
-                const pairs = try arena.alloc(Value, obj.count());
-                var it = obj.iterator();
-                var n: usize = 0;
-                while (it.next()) |entry| : (n += 1) {
-                    const pair = try arena.alloc(Value, 2);
-                    pair[0] = .{ .string = entry.key_ptr.* };
-                    pair[1] = entry.value_ptr.*;
-                    pairs[n] = .{ .array = pair };
-                }
-                break :blk pairs;
-            },
-            else => &.{},
-        };
+        if (collection == .nil or (collection == .bool and !collection.bool)) return;
 
-        // Keep items with offset <= index < offset + limit.
-        // (A string is always its single item: Ruby ignores offset/limit for it.)
-        const sliceable = collection != .string;
-        const from: i64 = if (!sliceable) 0 else if (tablerow.offset) |e| try tablerowAttributeInteger(try ctx.evaluate(e)) else 0;
-        const to: ?i64 = if (!sliceable) null else if (tablerow.limit) |e| from +| try tablerowAttributeInteger(try ctx.evaluate(e)) else null;
-        const len: i64 = @intCast(all_items.len);
-        const start: usize = @intCast(std.math.clamp(from, 0, len));
-        const end: usize = @intCast(std.math.clamp(to orelse len, @as(i64, @intCast(start)), len));
-        const items = all_items[start..end];
+        const from: i64 = if (tablerow.offset) |e| try tablerowAttributeInteger(try ctx.evaluate(e)) else 0;
+        const to: ?i64 = if (tablerow.limit) |e| from +| try tablerowAttributeInteger(try ctx.evaluate(e)) else null;
+        const items = for_tag.sliceItems(collection, try for_tag.collectionItems(arena, collection), from, to);
 
         const cols: i64 = if (tablerow.cols) |e| try tablerowAttributeInteger(try ctx.evaluate(e)) else @intCast(items.len);
 
@@ -1274,13 +1270,18 @@ pub const Template = struct {
         try output.appendSlice(arena, "</tr>\n");
     }
 
-    /// The integer value of a counter variable (0 when unset).
-    fn counterValue(ctx: *const Context, name: []const u8) !i64 {
-        const v = ctx.get(name) orelse return 0;
-        return switch (v) {
-            .integer => |n| n,
-            else => @intFromFloat(try v.toNumber()),
-        };
+    /// The register holding a cycle's position. Named cycles share their
+    /// group; unnamed cycles of the same literal values share a position, but
+    /// one with a variable among its values has its own (as in Ruby Liquid).
+    fn cycleKey(arena: Allocator, cyc: Cycle) ![]const u8 {
+        if (cyc.getGroup()) |g| return std.fmt.allocPrint(arena, "cycle:{s}", .{g});
+        const values = cyc.getValues();
+        const literals = try arena.alloc(Value, values.len);
+        for (values, literals) |expr, *lit| {
+            if (expr != .literal) return std.fmt.allocPrint(arena, "cycle@{x}", .{@intFromPtr(values.ptr)});
+            lit.* = expr.literal;
+        }
+        return std.fmt.allocPrint(arena, "cycle={s}", .{try (Value{ .array = literals }).toString(arena)});
     }
 
     /// Populate context from anytype vars
@@ -1811,4 +1812,48 @@ test "Template - tablerow tag" {
         "<tr class=\"row1\">\n<td class=\"col1\">abc</td></tr>\n",
         "{% tablerow a in 'abc' limit: 0 offset: 5 %}{{ a }}{% endtablerow %}",
     );
+}
+
+test "Template - increment and decrement counters are separate from assigns" {
+    try expectRender("0110", "{% assign var = 10 %}{% increment var %}{% increment var %}{{ var }}");
+    try expectRender("00-1-1", "{% increment x %}{% decrement x %}{% decrement x %}{{ x }}");
+    try expectRender("012|3", "{% for i in (1..3) %}{% increment c %}{% endfor %}|{{ c }}");
+}
+
+test "Template - cycle positions" {
+    // Unnamed cycles share a position only when their values are all literals.
+    try expectRender("aa", "{% assign x = 'a' %}{% cycle x, 'b' %}{% cycle x, 'b' %}");
+    try expectRender("aba", "{% cycle 'a', 'b' %}{% cycle \"a\", \"b\" %}{% cycle 'a', 'b', 'c' %}");
+    try expectRender("xyxyxy", "{% for i in (1..3) %}{% cycle 'g': 'x', 'y' %}{% cycle 'g': 'x', 'y' %}{% endfor %}");
+}
+
+test "Template - ifchanged" {
+    try expectRender("123", "{% for i in (1..6) %}{% ifchanged %}{{ i | plus: 1 | divided_by: 2 }}{% endifchanged %}{% endfor %}");
+}
+
+test "Template - case with several values per when" {
+    try expectRender("AB", "{% case 2 %}{% when 1, 2 %}A{% when 2 or 3 %}B{% else %}C{% endcase %}");
+    try expectRender("E1B", "{% case 2 %}{% when 5 %}A{% else %}E1{% when 2 %}B{% else %}E2{% endcase %}");
+    try expectRender("yes", "{% assign e = '' %}{% case e %}{% when 2 or empty %}yes{% else %}no{% endcase %}");
+}
+
+test "Template - empty and blank comparisons" {
+    try expectRender("blank", "{% assign s = '  ' %}{% if s == blank %}blank{% endif %}{% if s == empty %}empty{% endif %}");
+    try expectRender("nb", "{% if nothing == blank %}nb{% endif %}{% if nothing == empty %}ne{% endif %}");
+    try expectRender("fb", "{% if 0 == blank %}zb{% endif %}{% if false == blank %}fb{% endif %}");
+}
+
+test "Template - whitespace in blank block bodies is dropped" {
+    try expectRender("[result]", "{% case 1 %}{% when 1, 2 %} {% assign r = 'result' %} {% endcase %}[{{ r }}]");
+    try expectRender("[][]", "[{% if true %} {% assign z = 1 %} {% endif %}][{% for i in (1..3) %} {% assign y = i %} {% endfor %}]");
+    try expectRender("[ x ]", "[{% if true %} x {% endif %}]");
+}
+
+test "Template - for limit, offset and continue" {
+    try expectRender(
+        "12|34|5|none",
+        "{% assign n = 2 %}{% for i in (1..5) limit: n %}{{ i }}{% endfor %}|{% for i in (1..5) offset: continue limit: n %}{{ i }}{% endfor %}|{% for i in (1..5) offset: continue %}{{ i }}{% endfor %}|{% for i in (1..5) offset: continue %}{{ i }}{% else %}none{% endfor %}",
+    );
+    try expectRender("32|12", "{% for i in (1..5) reversed limit: 2 offset: 1 %}{{ i }}{% endfor %}|{% for i in (1..5) limit: '2' %}{{ i }}{% endfor %}");
+    try expectRender("abc|none", "{% for c in 'abc' %}{{ c }}{% endfor %}|{% for c in 5 %}x{% else %}none{% endfor %}");
 }

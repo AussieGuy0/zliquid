@@ -1,22 +1,25 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Expression = @import("../ast.zig").Expression;
-const Context = @import("../context.zig").Context;
 const Value = @import("../value.zig").Value;
 
-/// For loop parameters
-pub const ForParams = struct {
-    limit: ?usize = null,
-    offset: usize = 0,
-    reversed: bool = false,
+/// Where a `for` loop starts: at index 0, at an expression, or where the
+/// previous loop with the same name stopped (`offset: continue`).
+pub const Offset = union(enum) {
+    none,
+    @"continue",
+    expr: Expression,
 };
 
-/// For loop tag
 pub fn For(comptime NodeType: type) type {
     return struct {
         variable_name: []const u8,
         collection: Expression,
-        params: ForParams,
+        /// `variable-collection`, the key for `offset: continue`.
+        name: []const u8,
+        limit: ?Expression = null,
+        offset: Offset = .none,
+        reversed: bool = false,
         body_nodes: []NodeType,
         else_nodes: ?[]NodeType,
 
@@ -24,7 +27,10 @@ pub fn For(comptime NodeType: type) type {
 
         pub fn deinit(self: Self, allocator: Allocator) void {
             allocator.free(self.variable_name);
+            allocator.free(self.name);
             self.collection.deinit(allocator);
+            if (self.limit) |l| l.deinit(allocator);
+            if (self.offset == .expr) self.offset.expr.deinit(allocator);
 
             for (self.body_nodes) |node| {
                 var n = node;
@@ -40,75 +46,42 @@ pub fn For(comptime NodeType: type) type {
                 allocator.free(else_n);
             }
         }
-
-        /// Execute result - either loop iteration info or signal
-        pub const ExecuteResult = union(enum) {
-            iterate: struct {
-                items: []Value,
-                start_index: usize,
-                end_index: usize,
-                reversed: bool,
-            },
-            empty: ?[]const NodeType, // else nodes if empty
-        };
-
-        /// Execute the for loop setup (returns iteration parameters)
-        pub fn execute(self: Self, ctx: *const Context, allocator: Allocator) !ExecuteResult {
-            // Evaluate the collection
-            const collection_value = try ctx.evaluate(self.collection);
-
-            // Get array from collection
-            const items = switch (collection_value) {
-                .array => |arr| arr,
-                else => {
-                    // Not an array - execute else branch or return empty
-                    return ExecuteResult{ .empty = self.else_nodes };
-                },
-            };
-
-            // If array is empty, execute else branch
-            if (items.len == 0) {
-                return ExecuteResult{ .empty = self.else_nodes };
-            }
-
-            // Calculate iteration range
-            const start_index = self.params.offset;
-            var end_index = items.len;
-
-            // Apply limit if specified
-            if (self.params.limit) |limit| {
-                const max_end = @min(start_index + limit, items.len);
-                end_index = max_end;
-            }
-
-            // If start is beyond array length, execute else
-            if (start_index >= items.len) {
-                return ExecuteResult{ .empty = self.else_nodes };
-            }
-
-            return ExecuteResult{
-                .iterate = .{
-                    .items = try allocator.dupe(Value, items),
-                    .start_index = start_index,
-                    .end_index = end_index,
-                    .reversed = self.params.reversed,
-                },
-            };
-        }
-
-        /// Get the loop body nodes
-        pub fn getBodyNodes(self: Self) []const NodeType {
-            return self.body_nodes;
-        }
-
-        /// Get the variable name
-        pub fn getVariableName(self: Self) []const u8 {
-            return self.variable_name;
-        }
     };
 }
 
-/// Forloop special variable
+/// The items Ruby's `each` yields for a loop over `value`: an array's items,
+/// a hash's `[key, value]` pairs, or a non-empty string as one item. Other
+/// values have no items.
+pub fn collectionItems(allocator: Allocator, value: Value) ![]const Value {
+    return switch (value) {
+        .array => |arr| arr,
+        .string => |s| if (s.len == 0) &.{} else try allocator.dupe(Value, &.{value}),
+        .object => |obj| blk: {
+            const pairs = try allocator.alloc(Value, obj.count());
+            var it = obj.iterator();
+            var n: usize = 0;
+            while (it.next()) |entry| : (n += 1) {
+                const pair = try allocator.alloc(Value, 2);
+                pair[0] = .{ .string = entry.key_ptr.* };
+                pair[1] = entry.value_ptr.*;
+                pairs[n] = .{ .array = pair };
+            }
+            break :blk pairs;
+        },
+        else => &.{},
+    };
+}
+
+/// The items with `from <= index < to` (Ruby's `slice_collection`). A string
+/// is always its single item.
+pub fn sliceItems(collection: Value, items: []const Value, from: i64, to: ?i64) []const Value {
+    if (collection == .string) return items;
+    const len: i64 = @intCast(items.len);
+    const start: usize = @intCast(std.math.clamp(from, 0, len));
+    const end: usize = @intCast(std.math.clamp(to orelse len, @as(i64, @intCast(start)), len));
+    return items[start..end];
+}
+
 pub const ForloopVar = struct {
     index: usize, // 1-based
     index0: usize, // 0-based
@@ -132,3 +105,15 @@ pub const ForloopVar = struct {
         return Value{ .object = obj };
     }
 };
+
+const testing = std.testing;
+
+test "sliceItems - Ruby slice_collection bounds" {
+    const items = [_]Value{ .{ .integer = 1 }, .{ .integer = 2 }, .{ .integer = 3 } };
+    const arr = Value{ .array = @constCast(&items) };
+    try testing.expectEqual(@as(usize, 2), sliceItems(arr, &items, 1, null).len);
+    try testing.expectEqual(@as(usize, 1), sliceItems(arr, &items, 1, 2).len);
+    try testing.expectEqual(@as(usize, 0), sliceItems(arr, &items, 5, null).len);
+    try testing.expectEqual(@as(usize, 2), sliceItems(arr, &items, -1, 2).len);
+    try testing.expectEqual(@as(usize, 0), sliceItems(arr, &items, 2, 1).len);
+}

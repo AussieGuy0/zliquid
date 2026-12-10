@@ -8,10 +8,22 @@ const Lookup = @import("ast.zig").Lookup;
 const Condition = @import("ast.zig").Condition;
 
 /// Runtime context for template rendering
-/// Manages variable scopes and provides variable lookup
+///
+/// Variable lookup follows Ruby Liquid: block scopes (loop variables) first,
+/// then assigned variables, then `increment`/`decrement` counters, then the
+/// input data (the outermost scope, filled with `set` before rendering).
 pub const Context = struct {
     allocator: Allocator,
     scopes: std.ArrayList(std.StringHashMap(Value)),
+    /// Variables set by `assign` and `capture`.
+    assigns: std.StringHashMap(Value),
+    /// `increment`/`decrement` counters, independent of assigned variables.
+    counters: std.StringHashMap(i64),
+    /// Render state that is not visible to templates (cycle positions,
+    /// `offset: continue` positions).
+    registers: std.StringHashMap(i64),
+    /// The last output of an `ifchanged` block.
+    ifchanged: ?[]const u8 = null,
     /// The current time (Unix seconds) for `'now'` / `'today'` in date filters.
     /// When null, those dates are left as they are.
     now: ?i64 = null,
@@ -25,21 +37,35 @@ pub const Context = struct {
         return .{
             .allocator = allocator,
             .scopes = scopes,
+            .assigns = std.StringHashMap(Value).init(allocator),
+            .counters = std.StringHashMap(i64).init(allocator),
+            .registers = std.StringHashMap(i64).init(allocator),
         };
     }
 
-    pub fn deinit(self: *Context) void {
-        for (self.scopes.items) |*scope| {
-            var it = scope.keyIterator();
-            while (it.next()) |key| {
-                const value = scope.get(key.*).?;
-                self.allocator.free(key.*);
-                var val = value;
-                val.deinit(self.allocator);
-            }
-            scope.deinit();
+    fn deinitScope(self: *Context, scope: *std.StringHashMap(Value)) void {
+        var it = scope.iterator();
+        while (it.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            var val = entry.value_ptr.*;
+            val.deinit(self.allocator);
         }
+        scope.deinit();
+    }
+
+    fn deinitKeys(self: *Context, map: *std.StringHashMap(i64)) void {
+        var it = map.keyIterator();
+        while (it.next()) |key| self.allocator.free(key.*);
+        map.deinit();
+    }
+
+    pub fn deinit(self: *Context) void {
+        for (self.scopes.items) |*scope| self.deinitScope(scope);
         self.scopes.deinit(self.allocator);
+        self.deinitScope(&self.assigns);
+        self.deinitKeys(&self.counters);
+        self.deinitKeys(&self.registers);
+        if (self.ifchanged) |last| self.allocator.free(last);
     }
 
     /// Push a new scope onto the stack
@@ -51,55 +77,57 @@ pub const Context = struct {
     /// Pop the top scope from the stack
     pub fn pop(self: *Context) void {
         if (self.scopes.items.len > 1) { // Keep at least one scope
-            const idx = self.scopes.items.len - 1;
-            var scope = self.scopes.items[idx];
-            var it = scope.keyIterator();
-            while (it.next()) |key| {
-                const value = scope.get(key.*).?;
-                self.allocator.free(key.*);
-                var val = value;
-                val.deinit(self.allocator);
-            }
-            scope.deinit();
-            _ = self.scopes.swapRemove(idx);
+            var scope = self.scopes.pop().?;
+            self.deinitScope(&scope);
         }
     }
 
-    /// Set a variable in the current (innermost) scope
+    /// Set a variable in the current (innermost) scope. Before rendering, this
+    /// sets the input data.
     pub fn set(self: *Context, key: []const u8, value: Value) !void {
-        try self.setIn(self.scopes.items.len - 1, key, value);
+        try putValue(self.allocator, &self.scopes.items[self.scopes.items.len - 1], key, value);
     }
 
-    /// Set a variable in the outermost scope, so it outlives the blocks that
-    /// pushed scopes (Ruby Liquid's `assign`/`capture` behave this way).
+    /// Assign a variable (`assign`/`capture`): it outlives the blocks that
+    /// pushed scopes, and shadows the input data.
     pub fn setGlobal(self: *Context, key: []const u8, value: Value) !void {
-        try self.setIn(0, key, value);
+        try putValue(self.allocator, &self.assigns, key, value);
     }
 
-    fn setIn(self: *Context, scope_index: usize, key: []const u8, value: Value) !void {
-        const current_scope = &self.scopes.items[scope_index];
-
+    fn putValue(allocator: Allocator, map: *std.StringHashMap(Value), key: []const u8, value: Value) !void {
         // If key already exists, free old value
-        if (current_scope.fetchRemove(key)) |kv| {
-            self.allocator.free(kv.key);
+        if (map.fetchRemove(key)) |kv| {
+            allocator.free(kv.key);
             var old_val = kv.value;
-            old_val.deinit(self.allocator);
+            old_val.deinit(allocator);
         }
-
-        const key_copy = try self.allocator.dupe(u8, key);
-        try current_scope.put(key_copy, value);
+        const key_copy = try allocator.dupe(u8, key);
+        errdefer allocator.free(key_copy);
+        try map.put(key_copy, value);
     }
 
-    /// Get a variable from the scope stack (searches from top to bottom)
+    /// Set an integer in `counters` or `registers`.
+    pub fn putInt(self: *Context, map: *std.StringHashMap(i64), key: []const u8, value: i64) !void {
+        const entry = try map.getOrPut(key);
+        if (!entry.found_existing) {
+            entry.key_ptr.* = self.allocator.dupe(u8, key) catch |err| {
+                map.removeByPtr(entry.key_ptr);
+                return err;
+            };
+        }
+        entry.value_ptr.* = value;
+    }
+
+    /// Get a variable (see the lookup order on `Context`).
     pub fn get(self: *const Context, key: []const u8) ?Value {
         var i = self.scopes.items.len;
-        while (i > 0) {
+        while (i > 1) {
             i -= 1;
-            if (self.scopes.items[i].get(key)) |value| {
-                return value;
-            }
+            if (self.scopes.items[i].get(key)) |value| return value;
         }
-        return null;
+        if (self.assigns.get(key)) |value| return value;
+        if (self.counters.get(key)) |n| return Value{ .integer = n };
+        return self.scopes.items[0].get(key);
     }
 
     /// Evaluate an expression to a value
@@ -264,6 +292,28 @@ pub const Context = struct {
         }
     }
 
+    /// Liquid's `==`: comparing with the `empty` or `blank` keyword tests the
+    /// other side for emptiness or blankness; otherwise values are compared.
+    pub fn liquidEquals(left_expr: Expression, left: Value, right_expr: Expression, right: Value) bool {
+        if (keywordLiteral(left_expr)) |kw| return testKeyword(kw, right);
+        if (keywordLiteral(right_expr)) |kw| return testKeyword(kw, left);
+        return left.equals(right);
+    }
+
+    const Keyword = enum { empty, blank };
+
+    fn keywordLiteral(expr: Expression) ?Keyword {
+        if (expr != .variable or expr.variable.lookups.len != 0) return null;
+        return std.meta.stringToEnum(Keyword, expr.variable.name);
+    }
+
+    fn testKeyword(kw: Keyword, value: Value) bool {
+        return switch (kw) {
+            .empty => value.isEmpty(),
+            .blank => value.isBlank(),
+        };
+    }
+
     /// Evaluate a condition to a boolean
     pub fn evaluateCondition(self: *const Context, condition: Condition) !bool {
         // Evaluate left expression
@@ -277,9 +327,9 @@ pub const Context = struct {
             const right_value = try self.evaluate(condition.right.?);
 
             if (std.mem.eql(u8, condition.operator.?, "==")) {
-                break :blk left_value.equals(right_value);
+                break :blk liquidEquals(condition.left, left_value, condition.right.?, right_value);
             } else if (std.mem.eql(u8, condition.operator.?, "!=") or std.mem.eql(u8, condition.operator.?, "<>")) {
-                break :blk !left_value.equals(right_value);
+                break :blk !liquidEquals(condition.left, left_value, condition.right.?, right_value);
             } else if (std.mem.eql(u8, condition.operator.?, "<")) {
                 const left_num = try left_value.toNumber();
                 const right_num = try right_value.toNumber();
