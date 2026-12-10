@@ -56,6 +56,7 @@ fn printUsage(io: Io) !void {
         \\  --context <file>    Read JSON context from file
         \\  --context-stdin     Read JSON context from stdin after template
         \\  --now <seconds>     Current time (Unix seconds) for 'now' in date filters
+        \\  --inline-errors     Write render errors into the output and keep rendering
         \\  --partials <dir>    Load include/render partials from <dir>/<name>.liquid
         \\  --partials-json <file>
         \\                      Load partials from a JSON object of name -> source
@@ -72,6 +73,7 @@ fn renderCommand(allocator: std.mem.Allocator, io: Io, args: []const []const u8)
     var context_from_stdin = false;
     var now: i64 = @intCast(@divFloor(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
     var partials: Partials = .none;
+    var inline_errors = false;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -85,6 +87,8 @@ fn renderCommand(allocator: std.mem.Allocator, io: Io, args: []const []const u8)
             i += 1;
         } else if (std.mem.eql(u8, args[i], "--context-stdin")) {
             context_from_stdin = true;
+        } else if (std.mem.eql(u8, args[i], "--inline-errors")) {
+            inline_errors = true;
         } else if (std.mem.eql(u8, args[i], "--partials") and i + 1 < args.len) {
             partials = .{ .dir = args[i + 1] };
             i += 1;
@@ -112,7 +116,7 @@ fn renderCommand(allocator: std.mem.Allocator, io: Io, args: []const []const u8)
         if (context_from_stdin) {
             if (std.mem.indexOf(u8, template_source, "\n\n")) |idx| {
                 defer allocator.free(template_source);
-                try doRender(allocator, io, now, partials, template_source[0..idx], template_source[idx + 2 ..]);
+                try doRender(allocator, io, .{ .now = now, .partials = partials, .inline_errors = inline_errors }, template_source[0..idx], template_source[idx + 2 ..]);
                 return;
             }
         }
@@ -139,7 +143,7 @@ fn renderCommand(allocator: std.mem.Allocator, io: Io, args: []const []const u8)
     }
     defer if (json_owned) allocator.free(json_source);
 
-    try doRender(allocator, io, now, partials, template_source, json_source);
+    try doRender(allocator, io, .{ .now = now, .partials = partials, .inline_errors = inline_errors }, template_source, json_source);
 }
 
 /// Where partials come from (`--partials` / `--partials-json`).
@@ -149,15 +153,23 @@ const Partials = union(enum) {
     json: []const u8,
 };
 
-fn doRender(allocator: std.mem.Allocator, io: Io, now: i64, partials: Partials, template_source: []const u8, json_source: []const u8) !void {
+/// Render settings from the command line.
+const Options = struct {
+    now: i64,
+    partials: Partials,
+    inline_errors: bool,
+};
+
+fn doRender(allocator: std.mem.Allocator, io: Io, options: Options, template_source: []const u8, json_source: []const u8) !void {
     // Parse template
     var tmpl = Template.init(allocator);
     defer tmpl.deinit();
+    tmpl.inline_errors = options.inline_errors;
 
     var dir_fs: liquid.DirFileSystem = undefined;
     var map_fs = liquid.MapFileSystem.init(allocator);
     defer map_fs.deinit();
-    switch (partials) {
+    switch (options.partials) {
         .none => {},
         .dir => |dir| {
             dir_fs = .{ .io = io, .root = dir };
@@ -180,7 +192,7 @@ fn doRender(allocator: std.mem.Allocator, io: Io, now: i64, partials: Partials, 
     const arena = render_arena.allocator();
 
     var ctx = try Context.init(arena);
-    ctx.now = now;
+    ctx.now = options.now;
     defer ctx.deinit();
 
     // Parse JSON context
@@ -201,7 +213,7 @@ fn doRender(allocator: std.mem.Allocator, io: Io, now: i64, partials: Partials, 
 
     // Render
     const output = tmpl.renderWithContext(allocator, &ctx) catch |err| {
-        std.debug.print("Liquid error: {s}\n", .{ctx.error_detail orelse liquid.errorMessage(err)});
+        std.debug.print("Liquid error: {s}\n", .{ctx.error_detail.* orelse liquid.errorMessage(err)});
         std.process.exit(1);
     };
     defer allocator.free(output);

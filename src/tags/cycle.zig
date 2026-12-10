@@ -7,6 +7,8 @@ const Expression = @import("../ast.zig").Expression;
 pub const Cycle = struct {
     group: ?[]const u8,
     values: []Expression,
+    /// Source line, for error messages.
+    line: u32 = 0,
 
     pub fn getGroup(self: Cycle) ?[]const u8 {
         return self.group;

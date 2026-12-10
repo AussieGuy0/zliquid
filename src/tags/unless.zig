@@ -9,6 +9,8 @@ pub fn Unless(comptime NodeType: type) type {
         condition: Condition,
         unless_nodes: []NodeType,
         else_nodes: ?[]NodeType,
+        /// Source line, for error messages.
+        line: u32 = 0,
 
         const Self = @This();
 

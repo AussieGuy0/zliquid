@@ -32,6 +32,20 @@ LiquidSpec.configure do |config|
   # Start with basics suite - essential Liquid features
   config.suite = :liquid_ruby
 
+  # Run the specs for both error modes: raised errors, and errors rendered
+  # inline (zliquid's --inline-errors).
+  config.render_error_modes = [:raise, :inline]
+
+  # Optional behaviors the reference Ruby adapter also leaves out: newer
+  # strict2 rules, Shopify's own error format and tags, and Ruby-specific
+  # drop and environment details.
+  config.missing_features = [
+    :self_environment_shadowing, :drop_class_output, :shopify_tags, :shopify_objects,
+    :shopify_filters, :shopify_includes, :shopify_blank, :shopify_error_handling,
+    :shopify_error_format, :shopify_string_access, :range_resource_limits,
+    :strict2_blank_body_errors,
+  ]
+
   # Optional: uncomment to filter to specific tests
   # config.filter = /assign/
 end
@@ -137,6 +151,8 @@ LiquidSpec.render do |ctx, assigns, render_options|
       "--now", Time.now.to_i.to_s,
     ]
     args += ["--partials-json", partials_file.path] if partials_file
+    # Errors are rendered into the output unless the spec expects them raised.
+    args << "--inline-errors" unless render_options[:strict_errors]
     stdout, stderr, status = Open3.capture3(*args)
 
     if DEBUG
@@ -154,8 +170,9 @@ LiquidSpec.render do |ctx, assigns, render_options|
       if render_options[:strict_errors]
         raise stderr.empty? ? "Render failed with exit code #{status.exitstatus}" : stderr
       else
-        # In non-strict mode, return error inline (Liquid behavior)
-        stderr.empty? ? "" : "Liquid error: #{stderr.strip}"
+        # In non-strict mode, return the error as output (zliquid already
+        # prefixes it with "Liquid error: ")
+        stderr.strip
       end
     end
   ensure

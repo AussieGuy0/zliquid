@@ -29,6 +29,8 @@ pub fn If(comptime NodeType: type) type {
         then_nodes: []NodeType,
         elsif_branches: []ElsifBranch(NodeType),
         else_nodes: ?[]NodeType,
+        /// Source line, for error messages.
+        line: u32 = 0,
 
         const Self = @This();
 

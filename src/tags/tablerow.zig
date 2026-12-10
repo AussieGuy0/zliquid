@@ -13,6 +13,8 @@ pub fn TableRow(comptime NodeType: type) type {
         limit: ?Expression = null,
         offset: ?Expression = null,
         body_nodes: []NodeType,
+        /// Source line, for error messages.
+        line: u32 = 0,
 
         const Self = @This();
 

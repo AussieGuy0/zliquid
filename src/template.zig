@@ -102,6 +102,8 @@ pub const Node = union(enum) {
 pub const Variable = struct {
     expression: Expression,
     filters: []Filter,
+    /// Source line, for error messages.
+    line: u32 = 0,
 
     pub fn deinit(self: Variable, allocator: Allocator) void {
         self.expression.deinit(allocator);
@@ -223,6 +225,8 @@ pub fn errorMessage(err: anyerror) []const u8 {
         error.IncludeNotAllowed => "include usage is not allowed in this context",
         error.IllegalTemplateName => "Argument error in tag 'include' - Illegal template name",
         error.NestingTooDeep => "Nesting too deep",
+        error.ComparisonFailed => "comparison failed",
+        error.WrongArgumentCount => "wrong number of arguments",
         error.ZeroDivision => "divided by 0",
         error.FloatDomain => "float domain error",
         error.InvalidInteger => "invalid integer",
@@ -245,6 +249,10 @@ pub const Template = struct {
     /// Where `{% include %}` and `{% render %}` load partials from. Without
     /// one, those tags fail with error.IncludesNotAllowed.
     file_system: ?FileSystem = null,
+    /// Write render errors into the output ("Liquid error (line 1): divided
+    /// by 0") and keep rendering, as Ruby Liquid's `render` does, instead of
+    /// failing the render.
+    inline_errors: bool = false,
 
     pub fn init(allocator: Allocator) Template {
         return .{
@@ -322,7 +330,8 @@ pub const Template = struct {
                     index.* += 1;
                 },
                 .variable_start => {
-                    const variable = try self.parseVariable(arena, token.content);
+                    var variable = try self.parseVariable(arena, token.content);
+                    variable.line = @intCast(token.line);
                     try nodes.append(arena, Node{ .variable = variable });
 
                     // Set flag if this token has trim_right
@@ -347,8 +356,9 @@ pub const Template = struct {
                     }
 
                     // Parse the tag (might be a block tag)
-                    const maybe_node = try self.parseTag(arena, tokens, index);
-                    if (maybe_node) |node| {
+                    if (try self.parseTag(arena, tokens, index)) |parsed| {
+                        var node = parsed;
+                        setLine(&node, @intCast(token.line));
                         try nodes.append(arena, node);
                     }
 
@@ -450,7 +460,7 @@ pub const Template = struct {
             return Node{ .variable = try self.parseVariable(arena, markup) };
         } else if (std.mem.eql(u8, tag_name, "liquid")) {
             index.* += 1;
-            return try self.parseLiquidTag(arena, trimmed[6..]);
+            return try self.parseLiquidTag(arena, token);
         } else if (std.mem.eql(u8, tag_name, "tablerow")) {
             return try self.parseTablerow(arena, tokens, index);
         } else if (std.mem.eql(u8, tag_name, "include") or std.mem.eql(u8, tag_name, "render")) {
@@ -472,13 +482,18 @@ pub const Template = struct {
 
     /// Parse the body of a `{% liquid %}` tag: one tag per line, without
     /// delimiters. Lines starting with `#` are comments.
-    fn parseLiquidTag(self: *Template, arena: Allocator, markup: []const u8) ParseError!?Node {
+    fn parseLiquidTag(self: *Template, arena: Allocator, liquid_token: Token) ParseError!?Node {
+        // The markup after the tag name; each line is one tag.
+        const content = liquid_token.content;
+        const markup_start = (std.mem.indexOf(u8, content, "liquid") orelse 0) + "liquid".len;
+        var line_number = liquid_token.line + std.mem.count(u8, content[0..markup_start], "\n");
+
         var line_tokens = std.ArrayList(Token).empty;
-        var lines = std.mem.splitScalar(u8, markup, '\n');
-        while (lines.next()) |raw_line| {
+        var lines = std.mem.splitScalar(u8, content[markup_start..], '\n');
+        while (lines.next()) |raw_line| : (line_number += 1) {
             const line = std.mem.trim(u8, raw_line, " \t\r");
             if (line.len == 0 or line[0] == '#') continue;
-            try line_tokens.append(arena, Token.init(.tag_start, line, 0, 0));
+            try line_tokens.append(arena, Token.init(.tag_start, line, 0, line_number));
         }
         var line_index: usize = 0;
         return Node{ .block = try self.parseNodesUntil(arena, line_tokens.items, &line_index, null) };
@@ -695,6 +710,36 @@ pub const Template = struct {
             };
         }
         return Node{ .case_block = case_block };
+    }
+
+    /// Record the source line on the nodes that can report render errors.
+    fn setLine(node: *Node, line: u32) void {
+        switch (node.*) {
+            .variable => |*n| n.line = line,
+            .if_block => |*n| n.line = line,
+            .unless_block => |*n| n.line = line,
+            .case_block => |*n| n.line = line,
+            .for_loop => |*n| n.line = line,
+            .tablerow => |*n| n.line = line,
+            .partial => |*n| n.line = line,
+            .cycle => |*n| n.line = line,
+            else => {},
+        }
+    }
+
+    /// The source line of a node (0 when not recorded).
+    fn nodeLine(node: Node) u32 {
+        return switch (node) {
+            .variable => |n| n.line,
+            .if_block => |n| n.line,
+            .unless_block => |n| n.line,
+            .case_block => |n| n.line,
+            .for_loop => |n| n.line,
+            .tablerow => |n| n.line,
+            .partial => |n| n.line,
+            .cycle => |n| n.line,
+            else => 0,
+        };
     }
 
     /// Parse the markup of an `include` or `render` tag.
@@ -1085,6 +1130,8 @@ pub const Template = struct {
         var output = std.ArrayList(u8).empty;
         defer output.deinit(arena);
 
+        if (self.inline_errors) ctx.inline_errors = true;
+
         // Partials loaded by include/render are parsed once per render.
         var cache = PartialCache{ .allocator = self.allocator, .file_system = self.file_system };
         const owns_cache = ctx.partials == null;
@@ -1189,6 +1236,11 @@ pub const Template = struct {
                     try ctx.evaluate(e)
                 else if (ctx.get(name)) |v| try v.clone(arena) else .nil;
 
+                // Errors inside the partial name it.
+                const outer_name = ctx.template_name;
+                ctx.template_name = name;
+                defer ctx.template_name = outer_name;
+
                 try ctx.push();
                 defer ctx.pop();
                 for (partial.attributes) |attr| try ctx.set(attr.name, try ctx.evaluate(attr.value));
@@ -1247,10 +1299,10 @@ pub const Template = struct {
     ) anyerror!void {
         var inner = try ctx.isolated();
         defer inner.deinit();
-        errdefer if (inner.error_detail) |detail| {
-            if (ctx.error_detail) |old| ctx.allocator.free(old);
-            ctx.error_detail = detail;
-            inner.error_detail = null;
+        inner.template_name = partial.name.literal.string;
+        errdefer if (inner.takeErrorDetail()) |detail| {
+            if (ctx.error_detail.*) |old| ctx.allocator.free(old);
+            ctx.error_detail.* = detail;
         };
 
         if (forloop) |f| try inner.set("forloop", f);
@@ -1264,6 +1316,9 @@ pub const Template = struct {
 
     /// Render `nodes` into `output`, recursing into blocks. Returns the pending
     /// interrupt, if a `break` or `continue` was hit.
+    ///
+    /// With `ctx.inline_errors`, a node that fails is replaced by its error
+    /// message (unless the node is blank, like `assign`) and rendering goes on.
     fn renderNodes(
         self: *const Template,
         arena: Allocator,
@@ -1272,114 +1327,147 @@ pub const Template = struct {
         output: *std.ArrayList(u8),
     ) anyerror!Interrupt {
         for (nodes) |node| {
-            switch (node) {
-                .text => |text| try output.appendSlice(arena, text),
-                .variable => |variable| {
-                    var value = try ctx.evaluate(variable.expression);
-                    for (variable.filters) |filter| {
-                        value = try self.applyFilter(arena, ctx, value, filter);
-                    }
-                    try output.appendSlice(arena, try value.toOutput(arena));
-                },
-                .assign => |assign_node| {
-                    try assign_node.execute(arena, ctx, self, Template.applyFilter);
-                },
-                .if_block => |if_block| {
-                    if (try if_block.execute(ctx)) |selected| {
-                        const interrupt = try self.renderNodes(arena, ctx, selected, output);
-                        if (interrupt != .none) return interrupt;
-                    }
-                },
-                .unless_block => |unless_block| {
-                    if (try unless_block.execute(ctx)) |selected| {
-                        const interrupt = try self.renderNodes(arena, ctx, selected, output);
-                        if (interrupt != .none) return interrupt;
-                    }
-                },
-                .case_block => |case_block| {
-                    // Every matching `when` renders; `else` only if none matched before it.
-                    const case_value = try ctx.evaluate(case_block.expression);
-                    var matched = false;
-                    for (case_block.branches) |branch| {
-                        const selected: ?[]const Node = switch (branch) {
-                            .when => |w| blk: {
-                                for (w.values) |value_expr| {
-                                    const when_value = try ctx.evaluate(value_expr);
-                                    if (Context.liquidEquals(case_block.expression, case_value, value_expr, when_value)) {
-                                        matched = true;
-                                        break :blk w.nodes;
-                                    }
+            const interrupt = self.renderNode(arena, ctx, node, output) catch |err| blk: {
+                if (!ctx.inline_errors or err == error.OutOfMemory) return err;
+                const detail = ctx.takeErrorDetail();
+                defer if (detail) |d| ctx.allocator.free(d);
+                // Blank tags (assign, capture, blocks of them) swallow their errors.
+                if (node == .variable or !isBlankNode(node)) {
+                    try writeInlineError(arena, output, ctx.template_name, nodeLine(node), detail orelse errorMessage(err));
+                }
+                break :blk .none;
+            };
+            if (interrupt != .none) return interrupt;
+        }
+        return .none;
+    }
+
+    /// Write "Liquid error (<template> line <n>): <message>", as Ruby Liquid does.
+    fn writeInlineError(arena: Allocator, output: *std.ArrayList(u8), template_name: ?[]const u8, line: u32, message: []const u8) !void {
+        try output.appendSlice(arena, "Liquid error");
+        if (line != 0) {
+            try output.appendSlice(arena, " (");
+            if (template_name) |name| try output.print(arena, "{s} ", .{name});
+            try output.print(arena, "line {d})", .{line});
+        }
+        try output.print(arena, ": {s}", .{message});
+    }
+
+    /// Render one node; see `renderNodes`.
+    fn renderNode(
+        self: *const Template,
+        arena: Allocator,
+        ctx: *Context,
+        node: Node,
+        output: *std.ArrayList(u8),
+    ) anyerror!Interrupt {
+        switch (node) {
+            .text => |text| try output.appendSlice(arena, text),
+            .variable => |variable| {
+                var value = try ctx.evaluate(variable.expression);
+                for (variable.filters) |filter| {
+                    value = try self.applyFilter(arena, ctx, value, filter);
+                }
+                try output.appendSlice(arena, try value.toOutput(arena));
+            },
+            .assign => |assign_node| {
+                try assign_node.execute(arena, ctx, self, Template.applyFilter);
+            },
+            .if_block => |if_block| {
+                if (try if_block.execute(ctx)) |selected| {
+                    const interrupt = try self.renderNodes(arena, ctx, selected, output);
+                    if (interrupt != .none) return interrupt;
+                }
+            },
+            .unless_block => |unless_block| {
+                if (try unless_block.execute(ctx)) |selected| {
+                    const interrupt = try self.renderNodes(arena, ctx, selected, output);
+                    if (interrupt != .none) return interrupt;
+                }
+            },
+            .case_block => |case_block| {
+                // Every matching `when` renders; `else` only if none matched before it.
+                const case_value = try ctx.evaluate(case_block.expression);
+                var matched = false;
+                for (case_block.branches) |branch| {
+                    const selected: ?[]const Node = switch (branch) {
+                        .when => |w| blk: {
+                            for (w.values) |value_expr| {
+                                const when_value = try ctx.evaluate(value_expr);
+                                if (Context.liquidEquals(case_block.expression, case_value, value_expr, when_value)) {
+                                    matched = true;
+                                    break :blk w.nodes;
                                 }
-                                break :blk null;
-                            },
-                            .@"else" => |else_nodes| if (matched) null else else_nodes,
-                        };
-                        if (selected) |branch_nodes| {
-                            const interrupt = try self.renderNodes(arena, ctx, branch_nodes, output);
-                            if (interrupt != .none) return interrupt;
-                        }
+                            }
+                            break :blk null;
+                        },
+                        .@"else" => |else_nodes| if (matched) null else else_nodes,
+                    };
+                    if (selected) |branch_nodes| {
+                        const interrupt = try self.renderNodes(arena, ctx, branch_nodes, output);
+                        if (interrupt != .none) return interrupt;
                     }
-                },
-                .for_loop => |for_loop| {
-                    const interrupt = try self.renderFor(arena, ctx, for_loop, output);
-                    if (interrupt != .none) return interrupt;
-                },
-                .tablerow => |tablerow| try self.renderTablerow(arena, ctx, tablerow, output),
-                .partial => |partial| {
-                    const interrupt = try self.renderPartial(arena, ctx, partial, output);
-                    if (interrupt != .none) return interrupt;
-                },
-                .block => |block_nodes| {
-                    const interrupt = try self.renderNodes(arena, ctx, block_nodes, output);
-                    if (interrupt != .none) return interrupt;
-                },
-                .ifchanged => |body| {
-                    // Output the body only if it differs from the last ifchanged output.
-                    var rendered = std.ArrayList(u8).empty;
-                    const interrupt = try self.renderNodes(arena, ctx, body, &rendered);
-                    const changed = if (ctx.ifchanged) |last| !std.mem.eql(u8, last, rendered.items) else true;
-                    if (changed) {
-                        try output.appendSlice(arena, rendered.items);
-                        const copy = try ctx.allocator.dupe(u8, rendered.items);
-                        if (ctx.ifchanged) |last| ctx.allocator.free(last);
-                        ctx.ifchanged = copy;
-                    }
-                    if (interrupt != .none) return interrupt;
-                },
-                .break_node => return .break_loop,
-                .continue_node => return .continue_loop,
-                .capture => |capture| {
-                    var captured = std.ArrayList(u8).empty;
-                    const interrupt = try self.renderNodes(arena, ctx, capture.getBodyNodes(), &captured);
-                    try ctx.setGlobal(capture.getVariableName(), Value{ .string = try captured.toOwnedSlice(arena) });
-                    if (interrupt != .none) return interrupt;
-                },
-                .raw => |raw| try output.appendSlice(arena, raw.getContent()),
-                .comment => {},
-                .increment => |inc| {
-                    // Counters are separate from assigned variables; they start at 0.
-                    const var_name = inc.getVariableName();
-                    const current = ctx.counters.get(var_name) orelse 0;
-                    try output.print(arena, "{d}", .{current});
-                    try ctx.putInt(&ctx.counters, var_name, current + 1);
-                },
-                .decrement => |dec| {
-                    const var_name = dec.getVariableName();
-                    const new_val = (ctx.counters.get(var_name) orelse 0) - 1;
-                    try ctx.putInt(&ctx.counters, var_name, new_val);
-                    try output.print(arena, "{d}", .{new_val});
-                },
-                .cycle => |cyc| {
-                    const values = cyc.getValues();
-                    if (values.len == 0) continue;
-                    const key = try cycleKey(arena, cyc);
-                    const len: i64 = @intCast(values.len);
-                    const idx = @mod(ctx.registers.get(key) orelse 0, len);
-                    const value = try ctx.evaluate(values[@intCast(idx)]);
-                    try output.appendSlice(arena, try value.toOutput(arena));
-                    try ctx.putInt(&ctx.registers, key, @mod(idx + 1, len));
-                },
-            }
+                }
+            },
+            .for_loop => |for_loop| {
+                const interrupt = try self.renderFor(arena, ctx, for_loop, output);
+                if (interrupt != .none) return interrupt;
+            },
+            .tablerow => |tablerow| try self.renderTablerow(arena, ctx, tablerow, output),
+            .partial => |partial| {
+                const interrupt = try self.renderPartial(arena, ctx, partial, output);
+                if (interrupt != .none) return interrupt;
+            },
+            .block => |block_nodes| {
+                const interrupt = try self.renderNodes(arena, ctx, block_nodes, output);
+                if (interrupt != .none) return interrupt;
+            },
+            .ifchanged => |body| {
+                // Output the body only if it differs from the last ifchanged output.
+                var rendered = std.ArrayList(u8).empty;
+                const interrupt = try self.renderNodes(arena, ctx, body, &rendered);
+                const changed = if (ctx.ifchanged) |last| !std.mem.eql(u8, last, rendered.items) else true;
+                if (changed) {
+                    try output.appendSlice(arena, rendered.items);
+                    const copy = try ctx.allocator.dupe(u8, rendered.items);
+                    if (ctx.ifchanged) |last| ctx.allocator.free(last);
+                    ctx.ifchanged = copy;
+                }
+                if (interrupt != .none) return interrupt;
+            },
+            .break_node => return .break_loop,
+            .continue_node => return .continue_loop,
+            .capture => |capture| {
+                var captured = std.ArrayList(u8).empty;
+                const interrupt = try self.renderNodes(arena, ctx, capture.getBodyNodes(), &captured);
+                try ctx.setGlobal(capture.getVariableName(), Value{ .string = try captured.toOwnedSlice(arena) });
+                if (interrupt != .none) return interrupt;
+            },
+            .raw => |raw| try output.appendSlice(arena, raw.getContent()),
+            .comment => {},
+            .increment => |inc| {
+                // Counters are separate from assigned variables; they start at 0.
+                const var_name = inc.getVariableName();
+                const current = ctx.counters.get(var_name) orelse 0;
+                try output.print(arena, "{d}", .{current});
+                try ctx.putInt(&ctx.counters, var_name, current + 1);
+            },
+            .decrement => |dec| {
+                const var_name = dec.getVariableName();
+                const new_val = (ctx.counters.get(var_name) orelse 0) - 1;
+                try ctx.putInt(&ctx.counters, var_name, new_val);
+                try output.print(arena, "{d}", .{new_val});
+            },
+            .cycle => |cyc| {
+                const values = cyc.getValues();
+                if (values.len == 0) return .none;
+                const key = try cycleKey(arena, cyc);
+                const len: i64 = @intCast(values.len);
+                const idx = @mod(ctx.registers.get(key) orelse 0, len);
+                const value = try ctx.evaluate(values[@intCast(idx)]);
+                try output.appendSlice(arena, try value.toOutput(arena));
+                try ctx.putInt(&ctx.registers, key, @mod(idx + 1, len));
+            },
         }
         return .none;
     }
@@ -1570,8 +1658,36 @@ pub const Template = struct {
         }
     }
 
+    /// How many arguments a built-in filter takes, counting the input (as
+    /// Ruby Liquid reports them); null for filters without a Ruby counterpart.
+    fn filterArity(filter_type: FilterType) ?struct { min: u8, max: u8 } {
+        return switch (filter_type) {
+            .abs, .base64_decode, .base64_encode, .base64_url_safe_decode, .base64_url_safe_encode, .capitalize, .ceil, .downcase, .escape, .escape_once, .first, .floor, .last, .lstrip, .newline_to_br, .reverse, .rstrip, .size, .squish, .strip, .strip_html, .strip_newlines, .upcase, .url_decode, .url_encode => .{ .min = 1, .max = 1 },
+            .append, .at_least, .at_most, .concat, .date, .divided_by, .map, .minus, .modulo, .plus, .prepend, .remove, .remove_first, .remove_last, .split, .times => .{ .min = 2, .max = 2 },
+            .compact, .join, .round, .sort, .sort_natural, .sum, .uniq => .{ .min = 1, .max = 2 },
+            .find, .find_index, .has, .reject, .replace, .replace_first, .slice, .where => .{ .min = 2, .max = 3 },
+            .replace_last => .{ .min = 3, .max = 3 },
+            .default, .truncate, .truncatewords => .{ .min = 1, .max = 3 },
+            else => null,
+        };
+    }
+
     /// Apply a filter to a value
     fn applyFilter(self: *const Template, allocator: Allocator, ctx: *const Context, value: Value, filter: Filter) !Value {
+        // Ruby's ArgumentError for a wrong number of arguments; keyword
+        // arguments count as one more (a hash).
+        if (filterArity(FilterType.fromName(filter.name))) |arity| {
+            const given = 1 + filter.args.len + @intFromBool(filter.named_args.len > 0);
+            if (given < arity.min or given > arity.max) {
+                if (arity.min == arity.max) {
+                    try ctx.setErrorDetail("wrong number of arguments (given {d}, expected {d})", .{ given, arity.min });
+                } else {
+                    try ctx.setErrorDetail("wrong number of arguments (given {d}, expected {d}..{d})", .{ given, arity.min, arity.max });
+                }
+                return error.WrongArgumentCount;
+            }
+        }
+
         const string_filters = @import("filters/string.zig");
         const array_filters = @import("filters/array.zig");
         const general_filters = @import("filters/general.zig");
@@ -2159,4 +2275,64 @@ test "Template - include and render errors" {
     try testing.expectError(TemplateError.ParseError, tmpl.parse("{% render name %}"));
     try tmpl.parse("{% include 'x' %}");
     try testing.expectError(error.IncludesNotAllowed, tmpl.render(testing.allocator, .{}));
+}
+
+fn expectRenderInline(expected: []const u8, source: []const u8) !void {
+    const MapFileSystem = @import("file_system.zig").MapFileSystem;
+    var partials = MapFileSystem.init(testing.allocator);
+    defer partials.deinit();
+    try partials.put("bad", "a{{ 1 | divided_by: 0 }}b");
+    try partials.put("inc", "{% include 'x' %}");
+    try partials.put("multi", "l1\n{{ 1 | divided_by: 0 }}");
+
+    var tmpl = Template.init(testing.allocator);
+    defer tmpl.deinit();
+    tmpl.file_system = partials.fileSystem();
+    tmpl.inline_errors = true;
+    try tmpl.parse(source);
+    const output = try tmpl.render(testing.allocator, .{});
+    defer testing.allocator.free(output);
+    try testing.expectEqualStrings(expected, output);
+}
+
+test "Template - inline errors" {
+    try expectRenderInline(
+        "a Liquid error (line 1): divided by 0 b\nLiquid error (line 2): invalid integer",
+        "a {{ 1 | divided_by: 0 }} b\n{{ 'x' | truncate: 'q' }}",
+    );
+    try expectRenderInline("Liquid error (line 1): divided by 0Liquid error (line 1): divided by 0", "{% for i in (1..2) %}{{ i | divided_by: 0 }}{% endfor %}");
+    try expectRenderInline("[xLiquid error (line 1): divided by 0y]", "{% capture c %}x{{ 1 | divided_by: 0 }}y{% endcapture %}[{{ c }}]");
+    // Inside {% liquid %}, lines count from the tag.
+    try expectRenderInline("Liquid error (line 3): divided by 0", "{% liquid\n assign x = 1\n echo 1 | divided_by: 0\n%}");
+}
+
+test "Template - inline errors in partials name the partial" {
+    try expectRenderInline("aLiquid error (bad line 1): divided by 0b|aLiquid error (bad line 1): divided by 0b", "{% render 'bad' %}|{% include 'bad' %}");
+    try expectRenderInline("l1\nLiquid error (multi line 2): divided by 0", "{% render 'multi' %}");
+    try expectRenderInline("Liquid error (inc line 1): include usage is not allowed in this context", "{% render 'inc' %}");
+    try expectRenderInline("Liquid error (line 1): Could not find asset missing", "{% include 'missing' %}");
+}
+
+test "Template - blank tags swallow inline errors" {
+    try expectRenderInline("beforeafter[]", "before{% assign v = 'x' | truncate: nil %}after[{{ v }}]");
+    try expectRenderInline("|Liquid error (line 1): invalid integer", "{% for i in (1..3) offset: 'bad' %}{% endfor %}|{% for i in (1..3) offset: 'bad' %}x{% endfor %}");
+}
+
+test "Template - comparison errors" {
+    try expectRenderInline(
+        "|Liquid error (line 1): comparison of Integer with String failed|Liquid error (line 1): comparison of String with 1 failed|",
+        "{% if 5 > 'x' %}{% endif %}|{% if 5 > 'x' %}x{% endif %}|{% if 'a' < 1 %}x{% endif %}|{% if 1 < nil %}x{% endif %}",
+    );
+    try expectRender("abf", "{% if 'a' < 'b' %}ab{% endif %}{% if nil < 1 %}n{% endif %}{% if true > 1 %}t{% endif %}{% if 2 > 1.5 %}f{% endif %}");
+}
+
+test "Template - wrong number of filter arguments" {
+    try expectRenderInline(
+        "Liquid error (line 1): wrong number of arguments (given 1, expected 2)|Liquid error (line 1): wrong number of arguments (given 4, expected 2..3)|a",
+        "{{ 'a-b-c' | split }}|{{ 'abc' | slice: 1, 2, 3 }}|{{ 'a' | nonexistent }}",
+    );
+    var tmpl = Template.init(testing.allocator);
+    defer tmpl.deinit();
+    try tmpl.parse("{{ 'a' | upcase: 1 }}");
+    try testing.expectError(error.WrongArgumentCount, tmpl.render(testing.allocator, .{}));
 }

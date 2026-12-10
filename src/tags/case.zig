@@ -29,6 +29,8 @@ pub fn Case(comptime NodeType: type) type {
     return struct {
         expression: Expression,
         branches: []Branch,
+        /// Source line, for error messages.
+        line: u32 = 0,
 
         pub const Branch = union(enum) {
             when: WhenBranch(NodeType),

@@ -160,3 +160,12 @@ counters and `break`/`continue`, while `render` sees only what is passed to it.
 
 From the command line, use `--partials <dir>` or `--partials-json <file>`
 (a JSON object of name to source).
+
+## Errors
+
+By default a render error (such as `divided_by: 0`) fails the render, and
+`liquid.errorMessage(err)` gives Liquid's message for it. Set
+`tmpl.inline_errors = true` (or pass `--inline-errors` on the command line)
+to render errors the way Ruby Liquid's `render` does: each failing tag or
+output is replaced by `Liquid error (line 1): divided by 0`, naming the
+partial when the error is inside one, and rendering continues.

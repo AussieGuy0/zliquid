@@ -32,9 +32,15 @@ pub const Context = struct {
     partials: ?*anyopaque = null,
     /// Set inside `{% render %}`, where `{% include %}` is not allowed.
     include_disabled: bool = false,
-    /// A message with details about the error a render returned (e.g. which
-    /// partial was missing), allocated with `allocator`.
-    error_detail: ?[]const u8 = null,
+    /// Render errors are written into the output ("Liquid error (line 1): ...")
+    /// and rendering continues, instead of the render failing.
+    inline_errors: bool = false,
+    /// The partial being rendered, for error messages (null for the main template).
+    template_name: ?[]const u8 = null,
+    /// A message with details about the last error (e.g. which partial was
+    /// missing), allocated with `allocator`. Behind a pointer so evaluation
+    /// through a `*const Context` can set it.
+    error_detail: *?[]const u8,
 
     pub fn init(allocator: Allocator) !Context {
         var scopes = std.ArrayList(std.StringHashMap(Value)).empty;
@@ -42,9 +48,13 @@ pub const Context = struct {
         const initial_scope = std.StringHashMap(Value).init(allocator);
         try scopes.append(allocator, initial_scope);
 
+        const error_detail = try allocator.create(?[]const u8);
+        error_detail.* = null;
+
         return .{
             .allocator = allocator,
             .scopes = scopes,
+            .error_detail = error_detail,
             .assigns = std.StringHashMap(Value).init(allocator),
             .counters = std.StringHashMap(i64).init(allocator),
             .registers = std.StringHashMap(i64).init(allocator),
@@ -74,7 +84,8 @@ pub const Context = struct {
         self.deinitKeys(&self.counters);
         self.deinitKeys(&self.registers);
         if (self.ifchanged) |last| self.allocator.free(last);
-        if (self.error_detail) |detail| self.allocator.free(detail);
+        if (self.error_detail.*) |detail| self.allocator.free(detail);
+        self.allocator.destroy(self.error_detail);
     }
 
     /// A context for `{% render %}`: no variables, counters or render state
@@ -84,14 +95,23 @@ pub const Context = struct {
         inner.now = self.now;
         inner.partials = self.partials;
         inner.include_disabled = true;
+        inner.inline_errors = self.inline_errors;
         return inner;
     }
 
     /// Record a detailed message for the error about to be returned.
-    pub fn setErrorDetail(self: *Context, comptime fmt: []const u8, args: anytype) !void {
+    pub fn setErrorDetail(self: *const Context, comptime fmt: []const u8, args: anytype) !void {
         const detail = try std.fmt.allocPrint(self.allocator, fmt, args);
-        if (self.error_detail) |old| self.allocator.free(old);
-        self.error_detail = detail;
+        if (self.error_detail.*) |old| self.allocator.free(old);
+        self.error_detail.* = detail;
+    }
+
+    /// Take the detailed message for the last error, if one was recorded.
+    /// The caller owns it (allocated with `allocator`).
+    pub fn takeErrorDetail(self: *const Context) ?[]const u8 {
+        const detail = self.error_detail.*;
+        self.error_detail.* = null;
+        return detail;
     }
 
     /// Push a new scope onto the stack
@@ -350,6 +370,70 @@ pub const Context = struct {
         };
     }
 
+    const Ordering = enum { lt, gt, le, ge };
+
+    fn orderingOperator(op: []const u8) ?Ordering {
+        if (std.mem.eql(u8, op, "<")) return .lt;
+        if (std.mem.eql(u8, op, ">")) return .gt;
+        if (std.mem.eql(u8, op, "<=")) return .le;
+        if (std.mem.eql(u8, op, ">=")) return .ge;
+        return null;
+    }
+
+    /// `<`, `>`, `<=`, `>=` as in Ruby: numbers compare with numbers and
+    /// strings with strings, and a number against a string is an error. Values
+    /// without an order (nil, booleans, arrays, hashes) on either side compare
+    /// false.
+    fn compareValues(self: *const Context, left: Value, right: Value, op: Ordering) !bool {
+        const ordered = struct {
+            fn f(v: Value) bool {
+                return v == .integer or v == .float or v == .string;
+            }
+        }.f;
+        if (!ordered(left) or !ordered(right)) return false;
+        const order: std.math.Order = switch (left) {
+            .integer, .float => switch (right) {
+                .integer, .float => blk: {
+                    const l: f64 = if (left == .integer) @floatFromInt(left.integer) else left.float;
+                    const r: f64 = if (right == .integer) @floatFromInt(right.integer) else right.float;
+                    if (left == .integer and right == .integer) break :blk std.math.order(left.integer, right.integer);
+                    if (std.math.isNan(l) or std.math.isNan(r)) return false;
+                    break :blk std.math.order(l, r);
+                },
+                else => return self.comparisonError(left, right),
+            },
+            .string => |l| switch (right) {
+                .string => |r| std.mem.order(u8, l, r),
+                else => return self.comparisonError(left, right),
+            },
+            else => return false,
+        };
+        return switch (op) {
+            .lt => order == .lt,
+            .gt => order == .gt,
+            .le => order != .gt,
+            .ge => order != .lt,
+        };
+    }
+
+    /// Ruby's "comparison of Integer with String failed" (a number on the
+    /// right is shown by value: "comparison of String with 1 failed").
+    fn comparisonError(self: *const Context, left: Value, right: Value) error{ ComparisonFailed, OutOfMemory } {
+        const left_class = switch (left) {
+            .integer => "Integer",
+            .float => "Float",
+            else => "String",
+        };
+        if (right == .string) {
+            try self.setErrorDetail("comparison of {s} with String failed", .{left_class});
+        } else {
+            const shown = try right.toString(self.allocator);
+            defer self.allocator.free(shown);
+            try self.setErrorDetail("comparison of {s} with {s} failed", .{ left_class, shown });
+        }
+        return error.ComparisonFailed;
+    }
+
     /// Evaluate a condition to a boolean
     pub fn evaluateCondition(self: *const Context, condition: Condition) !bool {
         // Evaluate left expression
@@ -366,22 +450,8 @@ pub const Context = struct {
                 break :blk liquidEquals(condition.left, left_value, condition.right.?, right_value);
             } else if (std.mem.eql(u8, condition.operator.?, "!=") or std.mem.eql(u8, condition.operator.?, "<>")) {
                 break :blk !liquidEquals(condition.left, left_value, condition.right.?, right_value);
-            } else if (std.mem.eql(u8, condition.operator.?, "<")) {
-                const left_num = try left_value.toNumber();
-                const right_num = try right_value.toNumber();
-                break :blk left_num < right_num;
-            } else if (std.mem.eql(u8, condition.operator.?, ">")) {
-                const left_num = try left_value.toNumber();
-                const right_num = try right_value.toNumber();
-                break :blk left_num > right_num;
-            } else if (std.mem.eql(u8, condition.operator.?, "<=")) {
-                const left_num = try left_value.toNumber();
-                const right_num = try right_value.toNumber();
-                break :blk left_num <= right_num;
-            } else if (std.mem.eql(u8, condition.operator.?, ">=")) {
-                const left_num = try left_value.toNumber();
-                const right_num = try right_value.toNumber();
-                break :blk left_num >= right_num;
+            } else if (orderingOperator(condition.operator.?)) |op| {
+                break :blk try self.compareValues(left_value, right_value, op);
             } else if (std.mem.eql(u8, condition.operator.?, "contains")) {
                 // String contains check
                 const left_str = try left_value.toString(self.allocator);

@@ -11,6 +11,8 @@ pub const Partial = struct {
     is_for: bool = false,
     alias: ?[]const u8 = null,
     attributes: []Attribute = &.{},
+    /// Source line, for error messages.
+    line: u32 = 0,
 
     pub const Kind = enum { include, render };
 

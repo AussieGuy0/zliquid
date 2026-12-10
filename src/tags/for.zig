@@ -22,6 +22,8 @@ pub fn For(comptime NodeType: type) type {
         reversed: bool = false,
         body_nodes: []NodeType,
         else_nodes: ?[]NodeType,
+        /// Source line, for error messages.
+        line: u32 = 0,
 
         const Self = @This();
 
