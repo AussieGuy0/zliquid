@@ -55,6 +55,7 @@ fn printUsage(io: Io) !void {
         \\  --stdin             Read template from stdin (reads until blank line, then JSON)
         \\  --context <file>    Read JSON context from file
         \\  --context-stdin     Read JSON context from stdin after template
+        \\  --now <seconds>     Current time (Unix seconds) for 'now' in date filters
         \\
     );
 }
@@ -64,6 +65,7 @@ fn renderCommand(allocator: std.mem.Allocator, io: Io, args: []const []const u8)
     var context_file: ?[]const u8 = null;
     var template_from_stdin = false;
     var context_from_stdin = false;
+    var now: i64 = @intCast(@divFloor(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -77,6 +79,12 @@ fn renderCommand(allocator: std.mem.Allocator, io: Io, args: []const []const u8)
             i += 1;
         } else if (std.mem.eql(u8, args[i], "--context-stdin")) {
             context_from_stdin = true;
+        } else if (std.mem.eql(u8, args[i], "--now") and i + 1 < args.len) {
+            now = std.fmt.parseInt(i64, args[i + 1], 10) catch {
+                std.debug.print("Error: --now expects Unix seconds, got '{s}'\n", .{args[i + 1]});
+                std.process.exit(1);
+            };
+            i += 1;
         }
     }
 
@@ -92,7 +100,7 @@ fn renderCommand(allocator: std.mem.Allocator, io: Io, args: []const []const u8)
         if (context_from_stdin) {
             if (std.mem.indexOf(u8, template_source, "\n\n")) |idx| {
                 defer allocator.free(template_source);
-                try doRender(allocator, io, template_source[0..idx], template_source[idx + 2 ..]);
+                try doRender(allocator, io, now, template_source[0..idx], template_source[idx + 2 ..]);
                 return;
             }
         }
@@ -119,10 +127,10 @@ fn renderCommand(allocator: std.mem.Allocator, io: Io, args: []const []const u8)
     }
     defer if (json_owned) allocator.free(json_source);
 
-    try doRender(allocator, io, template_source, json_source);
+    try doRender(allocator, io, now, template_source, json_source);
 }
 
-fn doRender(allocator: std.mem.Allocator, io: Io, template_source: []const u8, json_source: []const u8) !void {
+fn doRender(allocator: std.mem.Allocator, io: Io, now: i64, template_source: []const u8, json_source: []const u8) !void {
     // Parse template
     var tmpl = Template.init(allocator);
     defer tmpl.deinit();
@@ -138,6 +146,7 @@ fn doRender(allocator: std.mem.Allocator, io: Io, template_source: []const u8, j
     const arena = render_arena.allocator();
 
     var ctx = try Context.init(arena);
+    ctx.now = now;
     defer ctx.deinit();
 
     // Parse JSON context
@@ -158,8 +167,8 @@ fn doRender(allocator: std.mem.Allocator, io: Io, template_source: []const u8, j
 
     // Render
     const output = tmpl.renderWithContext(allocator, &ctx) catch |err| {
-        std.debug.print("Render error: {any}\n", .{err});
-        return err;
+        std.debug.print("Liquid error: {s}\n", .{liquid.errorMessage(err)});
+        std.process.exit(1);
     };
     defer allocator.free(output);
 
@@ -170,8 +179,8 @@ fn jsonToValue(allocator: std.mem.Allocator, json: std.json.Value) !Value {
     return switch (json) {
         .null => Value{ .nil = {} },
         .bool => |b| Value{ .bool = b },
-        .integer => |n| Value{ .number = @floatFromInt(n) },
-        .float => |n| Value{ .number = n },
+        .integer => |n| Value{ .integer = n },
+        .float => |n| Value{ .float = n },
         .string => |s| Value{ .string = try allocator.dupe(u8, s) },
         .array => |arr| blk: {
             var values = try allocator.alloc(Value, arr.items.len);
@@ -181,7 +190,7 @@ fn jsonToValue(allocator: std.mem.Allocator, json: std.json.Value) !Value {
             break :blk Value{ .array = values };
         },
         .object => |obj| blk: {
-            var hash = std.StringHashMap(Value).init(allocator);
+            var hash = Value.Object.init(allocator);
             var it = obj.iterator();
             while (it.next()) |entry| {
                 const key = try allocator.dupe(u8, entry.key_ptr.*);
@@ -192,7 +201,7 @@ fn jsonToValue(allocator: std.mem.Allocator, json: std.json.Value) !Value {
         },
         .number_string => |s| blk: {
             const n = std.fmt.parseFloat(f64, s) catch 0.0;
-            break :blk Value{ .number = n };
+            break :blk Value{ .float = n };
         },
     };
 }

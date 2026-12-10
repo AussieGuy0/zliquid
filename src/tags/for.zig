@@ -119,15 +119,15 @@ pub const ForloopVar = struct {
     rindex0: usize, // reverse 0-based
 
     pub fn toValue(self: ForloopVar, allocator: Allocator) !Value {
-        var obj = std.StringHashMap(Value).init(allocator);
+        var obj = Value.Object.init(allocator);
 
-        try obj.put("index", Value{ .number = @as(f64, @floatFromInt(self.index)) });
-        try obj.put("index0", Value{ .number = @as(f64, @floatFromInt(self.index0)) });
+        try obj.put("index", Value{ .integer = @intCast(self.index) });
+        try obj.put("index0", Value{ .integer = @intCast(self.index0) });
         try obj.put("first", Value{ .bool = self.first });
         try obj.put("last", Value{ .bool = self.last });
-        try obj.put("length", Value{ .number = @as(f64, @floatFromInt(self.length)) });
-        try obj.put("rindex", Value{ .number = @as(f64, @floatFromInt(self.rindex)) });
-        try obj.put("rindex0", Value{ .number = @as(f64, @floatFromInt(self.rindex0)) });
+        try obj.put("length", Value{ .integer = @intCast(self.length) });
+        try obj.put("rindex", Value{ .integer = @intCast(self.rindex) });
+        try obj.put("rindex0", Value{ .integer = @intCast(self.rindex0) });
 
         return Value{ .object = obj };
     }

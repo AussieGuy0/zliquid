@@ -9,6 +9,7 @@ require "json"
 require "open3"
 require "tempfile"
 require "set"
+require "date"
 
 # Path to the zliquid executable
 ZLIQUID_BIN = File.expand_path("zig-out/bin/zig", __dir__)
@@ -59,6 +60,10 @@ def to_json_safe(value, seen = Set.new)
   case value
   when NilClass, TrueClass, FalseClass, Numeric, String
     value
+  when Time, Date
+    # Liquid renders times and dates with to_s ("2006-07-05 10:00:00 -0400"),
+    # which zliquid's date filter parses.
+    value.to_s
   when Hash
     value.transform_values { |v| to_json_safe(v, seen) }
   when Array
@@ -114,7 +119,9 @@ LiquidSpec.render do |ctx, assigns, render_options|
       ctx[:zliquid_bin],
       "render",
       "--template", template_file.path,
-      "--context", context_file.path
+      "--context", context_file.path,
+      # liquid-spec freezes Time.now; pass it so 'now' and 'today' match.
+      "--now", Time.now.to_i.to_s
     )
 
     if DEBUG

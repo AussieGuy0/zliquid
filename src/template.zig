@@ -95,6 +95,7 @@ pub const Variable = struct {
 };
 
 /// All supported filter types
+/// Built-in filters
 const FilterType = enum {
     // String filters
     upcase,
@@ -104,34 +105,49 @@ const FilterType = enum {
     strip,
     lstrip,
     rstrip,
+    squish,
     replace,
+    replace_first,
+    replace_last,
+    remove,
+    remove_first,
+    remove_last,
     split,
     append,
     prepend,
-    remove,
-    remove_first,
+    slice,
     truncate,
     truncatewords,
     strip_html,
     strip_newlines,
     newline_to_br,
     escape,
+    escape_once,
     url_encode,
     url_decode,
+    base64_encode,
+    base64_decode,
+    base64_url_safe_encode,
+    base64_url_safe_decode,
 
     // Array filters
     join,
-    reverse,
-    sort,
-    group_by,
     first,
     last,
-    map,
-    where,
+    reverse,
     concat,
-    compact,
+    sort,
+    sort_natural,
     uniq,
-    slice,
+    compact,
+    map,
+    sum,
+    where,
+    reject,
+    has,
+    find,
+    find_index,
+    group_by,
 
     // General filters
     default,
@@ -152,70 +168,21 @@ const FilterType = enum {
     at_least,
     at_most,
 
-    // Unknown/unsupported filter
+    /// Not a built-in filter (may be a custom filter)
     unknown,
 
     /// Parse a filter name into a FilterType
     fn fromName(name: []const u8) FilterType {
-        const map = std.StaticStringMap(FilterType).initComptime(.{
-            // String filters
-            .{ "upcase", .upcase },
-            .{ "downcase", .downcase },
-            .{ "capitalize", .capitalize },
-            .{ "size", .size },
-            .{ "strip", .strip },
-            .{ "lstrip", .lstrip },
-            .{ "rstrip", .rstrip },
-            .{ "replace", .replace },
-            .{ "split", .split },
-            .{ "append", .append },
-            .{ "prepend", .prepend },
-            .{ "remove", .remove },
-            .{ "remove_first", .remove_first },
-            .{ "truncate", .truncate },
-            .{ "truncatewords", .truncatewords },
-            .{ "strip_html", .strip_html },
-            .{ "strip_newlines", .strip_newlines },
-            .{ "newline_to_br", .newline_to_br },
-            .{ "escape", .escape },
-            .{ "url_encode", .url_encode },
-            .{ "url_decode", .url_decode },
-
-            // Array filters
-            .{ "join", .join },
-            .{ "reverse", .reverse },
-            .{ "sort", .sort },
-            .{ "group_by", .group_by },
-            .{ "first", .first },
-            .{ "last", .last },
-            .{ "map", .map },
-            .{ "where", .where },
-            .{ "concat", .concat },
-            .{ "compact", .compact },
-            .{ "uniq", .uniq },
-            .{ "slice", .slice },
-
-            // General filters
-            .{ "default", .default },
-            .{ "date", .date },
-            .{ "date_to_string", .date_to_string },
-            .{ "date_to_long_string", .date_to_long_string },
-
-            // Math filters
-            .{ "plus", .plus },
-            .{ "minus", .minus },
-            .{ "times", .times },
-            .{ "divided_by", .divided_by },
-            .{ "modulo", .modulo },
-            .{ "abs", .abs },
-            .{ "ceil", .ceil },
-            .{ "floor", .floor },
-            .{ "round", .round },
-            .{ "at_least", .at_least },
-            .{ "at_most", .at_most },
-        });
-
-        return map.get(name) orelse .unknown;
+        const map = comptime blk: {
+            const fields = @typeInfo(FilterType).@"enum".field_names;
+            var entries: [fields.len + 1]struct { []const u8, FilterType } = undefined;
+            for (fields, 0..) |field_name, i| entries[i] = .{ field_name, @field(FilterType, field_name) };
+            // `h` is an alias of `escape`.
+            entries[fields.len] = .{ "h", .escape };
+            break :blk std.StaticStringMap(FilterType).initComptime(entries);
+        };
+        const filter_type = map.get(name) orelse return .unknown;
+        return if (filter_type == .unknown) .unknown else filter_type;
     }
 };
 
@@ -227,6 +194,23 @@ pub const CustomFilterFn = *const fn (
     value: Value,
     args: []Expression,
 ) anyerror!Value;
+
+/// The Liquid-style message for an error returned by `render`/`renderWithContext`,
+/// e.g. "divided by 0" (Liquid prefixes it with "Liquid error: ").
+pub fn errorMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.ZeroDivision => "divided by 0",
+        error.FloatDomain => "float domain error",
+        error.InvalidInteger => "invalid integer",
+        error.InvalidBase64 => "invalid base64 provided to base64_decode",
+        error.InvalidUrlSafeBase64 => "invalid base64 provided to base64_url_safe_decode",
+        error.InvalidByteSequence => "invalid byte sequence in UTF-8",
+        error.IncompatibleSort => "cannot sort values of incompatible types",
+        error.ConcatRequiresArray => "concat filter requires an array argument",
+        error.OutOfMemory => "out of memory",
+        else => @errorName(err),
+    };
+}
 
 /// Main template struct
 pub const Template = struct {
@@ -995,7 +979,7 @@ pub const Template = struct {
                     }
 
                     // Convert to string and append
-                    const str = try value.toString(arena);
+                    const str = try value.toOutput(arena);
                     try output.appendSlice(arena, str);
                 },
                 .assign => |assign_node| {
@@ -1018,7 +1002,7 @@ pub const Template = struct {
                                     for (variable.filters) |filter| {
                                         value = try self.applyFilter(arena, ctx, value, filter);
                                     }
-                                    const str = try value.toString(arena);
+                                    const str = try value.toOutput(arena);
                                     try output.appendSlice(arena, str);
                                 },
                                 .assign => |assign_node| {
@@ -1069,7 +1053,7 @@ pub const Template = struct {
                                     for (variable.filters) |filter| {
                                         value = try self.applyFilter(arena, ctx, value, filter);
                                     }
-                                    const str = try value.toString(arena);
+                                    const str = try value.toOutput(arena);
                                     try output.appendSlice(arena, str);
                                 },
                                 .assign => |assign_node| {
@@ -1116,7 +1100,7 @@ pub const Template = struct {
                                     for (variable.filters) |filter| {
                                         value = try self.applyFilter(arena, ctx, value, filter);
                                     }
-                                    const str = try value.toString(arena);
+                                    const str = try value.toOutput(arena);
                                     try output.appendSlice(arena, str);
                                 },
                                 .assign => |assign_node| {
@@ -1164,7 +1148,7 @@ pub const Template = struct {
                                             for (variable.filters) |filter| {
                                                 value = try self.applyFilter(arena, ctx, value, filter);
                                             }
-                                            const str = try value.toString(arena);
+                                            const str = try value.toOutput(arena);
                                             try output.appendSlice(arena, str);
                                         },
                                         else => {},
@@ -1227,7 +1211,7 @@ pub const Template = struct {
                                             for (variable.filters) |filter| {
                                                 value = try self.applyFilter(arena, ctx, value, filter);
                                             }
-                                            const str = try value.toString(arena);
+                                            const str = try value.toOutput(arena);
                                             try output.appendSlice(arena, str);
                                         },
                                         .assign => |assign_node| {
@@ -1252,7 +1236,7 @@ pub const Template = struct {
                                                             for (v.filters) |filter| {
                                                                 value = try self.applyFilter(arena, ctx, value, filter);
                                                             }
-                                                            const str = try value.toString(arena);
+                                                            const str = try value.toOutput(arena);
                                                             try output.appendSlice(arena, str);
                                                         },
                                                         else => {},
@@ -1298,7 +1282,7 @@ pub const Template = struct {
                                                                     for (v.filters) |filter| {
                                                                         value = try self.applyFilter(arena, ctx, value, filter);
                                                                     }
-                                                                    const str = try value.toString(arena);
+                                                                    const str = try value.toOutput(arena);
                                                                     try output.appendSlice(arena, str);
                                                                 },
                                                                 .for_loop => |third_level_for| {
@@ -1327,7 +1311,7 @@ pub const Template = struct {
                                                                                             for (v.filters) |filter| {
                                                                                                 value = try self.applyFilter(arena, ctx, value, filter);
                                                                                             }
-                                                                                            const str = try value.toString(arena);
+                                                                                            const str = try value.toOutput(arena);
                                                                                             try output.appendSlice(arena, str);
                                                                                         },
                                                                                         else => {},
@@ -1370,7 +1354,7 @@ pub const Template = struct {
                                 for (variable.filters) |filter| {
                                     value = try self.applyFilter(arena, ctx, value, filter);
                                 }
-                                const str = try value.toString(arena);
+                                const str = try value.toOutput(arena);
                                 try capture_output.appendSlice(arena, str);
                             },
                             else => {},
@@ -1397,7 +1381,7 @@ pub const Template = struct {
                     const str = try std.fmt.allocPrint(arena, "{d}", .{current});
                     try output.appendSlice(arena, str);
                     // Increment for next use
-                    try ctx.set(var_name, Value{ .number = @as(f64, @floatFromInt(current + 1)) });
+                    try ctx.set(var_name, Value{ .integer = current + 1 });
                 },
                 .decrement => |dec| {
                     // Get current value or start at 0
@@ -1408,7 +1392,7 @@ pub const Template = struct {
                         @as(i64, 0);
                     // Decrement first
                     const new_val = current - 1;
-                    try ctx.set(var_name, Value{ .number = @as(f64, @floatFromInt(new_val)) });
+                    try ctx.set(var_name, Value{ .integer = new_val });
                     // Output new value
                     const str = try std.fmt.allocPrint(arena, "{d}", .{new_val});
                     try output.appendSlice(arena, str);
@@ -1432,11 +1416,11 @@ pub const Template = struct {
 
                     // Output current value
                     const value = try ctx.evaluate(values[idx % values.len]);
-                    const str = try value.toString(arena);
+                    const str = try value.toOutput(arena);
                     try output.appendSlice(arena, str);
 
                     // Increment for next use
-                    try ctx.set(cycle_key, Value{ .number = @as(f64, @floatFromInt((idx + 1) % values.len)) });
+                    try ctx.set(cycle_key, Value{ .integer = @intCast((idx + 1) % values.len) });
                 },
             }
         }
@@ -1470,10 +1454,10 @@ pub const Template = struct {
 
         switch (type_info) {
             .int, .comptime_int => {
-                return Value{ .number = @as(f64, @floatFromInt(value)) };
+                return Value{ .integer = @intCast(value) };
             },
             .float, .comptime_float => {
-                return Value{ .number = @as(f64, @floatCast(value)) };
+                return Value{ .float = @floatCast(value) };
             },
             .bool => {
                 return Value{ .bool = value };
@@ -1509,306 +1493,111 @@ pub const Template = struct {
 
     /// Apply a filter to a value
     fn applyFilter(self: *const Template, allocator: Allocator, ctx: *const Context, value: Value, filter: Filter) !Value {
-        // Import filter implementations
         const string_filters = @import("filters/string.zig");
         const array_filters = @import("filters/array.zig");
         const general_filters = @import("filters/general.zig");
         const math_filters = @import("filters/math.zig");
+        const date_filter = @import("filters/date.zig");
 
-        const filter_type = FilterType.fromName(filter.name);
+        const a = allocator;
+        // Positional arguments: `arg(i)` is nil when missing, `opt(i)` is null.
+        const Args = struct {
+            ctx: *const Context,
+            filter: Filter,
 
-        switch (filter_type) {
+            fn arg(args: @This(), i: usize) !Value {
+                return if (i < args.filter.args.len) args.ctx.evaluate(args.filter.args[i]) else Value{ .nil = {} };
+            }
+
+            fn opt(args: @This(), i: usize) !?Value {
+                return if (i < args.filter.args.len) try args.ctx.evaluate(args.filter.args[i]) else null;
+            }
+        };
+        const args: Args = .{ .ctx = ctx, .filter = filter };
+
+        return switch (FilterType.fromName(filter.name)) {
             // String filters
-            .upcase => return try string_filters.upcase(allocator, value),
-            .downcase => return try string_filters.downcase(allocator, value),
-            .capitalize => return try string_filters.capitalize(allocator, value),
-            .size => return try string_filters.size(allocator, value),
-            .strip => return try string_filters.strip(allocator, value),
-            .lstrip => return try string_filters.lstrip(allocator, value),
-            .rstrip => return try string_filters.rstrip(allocator, value),
-
-            .replace => {
-                if (filter.args.len >= 2) {
-                    const from_val = try ctx.evaluate(filter.args[0]);
-                    const to_val = try ctx.evaluate(filter.args[1]);
-                    const from = try from_val.toString(allocator);
-                    defer allocator.free(from);
-                    const to = try to_val.toString(allocator);
-                    defer allocator.free(to);
-                    return try string_filters.replace(allocator, value, from, to);
-                }
-                return try value.clone(allocator);
-            },
-
-            .split => {
-                if (filter.args.len >= 1) {
-                    const delim_val = try ctx.evaluate(filter.args[0]);
-                    const delim = try delim_val.toString(allocator);
-                    defer allocator.free(delim);
-                    return try string_filters.split(allocator, value, delim);
-                }
-                return try value.clone(allocator);
-            },
-
-            .append => {
-                if (filter.args.len >= 1) {
-                    const suffix_val = try ctx.evaluate(filter.args[0]);
-                    const suffix = try suffix_val.toString(allocator);
-                    defer allocator.free(suffix);
-                    return try string_filters.append(allocator, value, suffix);
-                }
-                return try value.clone(allocator);
-            },
-
-            .prepend => {
-                if (filter.args.len >= 1) {
-                    const prefix_val = try ctx.evaluate(filter.args[0]);
-                    const prefix = try prefix_val.toString(allocator);
-                    defer allocator.free(prefix);
-                    return try string_filters.prepend(allocator, value, prefix);
-                }
-                return try value.clone(allocator);
-            },
-
-            .remove => {
-                if (filter.args.len >= 1) {
-                    const needle_val = try ctx.evaluate(filter.args[0]);
-                    const needle = try needle_val.toString(allocator);
-                    defer allocator.free(needle);
-                    return try string_filters.remove(allocator, value, needle);
-                }
-                return try value.clone(allocator);
-            },
-
-            .remove_first => {
-                if (filter.args.len >= 1) {
-                    const needle_val = try ctx.evaluate(filter.args[0]);
-                    const needle = try needle_val.toString(allocator);
-                    defer allocator.free(needle);
-                    return try string_filters.remove_first(allocator, value, needle);
-                }
-                return try value.clone(allocator);
-            },
-
-            .truncate => {
-                if (filter.args.len >= 1) {
-                    const length_val = try ctx.evaluate(filter.args[0]);
-                    const length = @as(usize, @intFromFloat(try length_val.toNumber()));
-                    const ellipsis = if (filter.args.len >= 2) blk: {
-                        const e_val = try ctx.evaluate(filter.args[1]);
-                        break :blk try e_val.toString(allocator);
-                    } else try allocator.dupe(u8, "...");
-                    defer allocator.free(ellipsis);
-                    return try string_filters.truncate(allocator, value, length, ellipsis);
-                }
-                return try value.clone(allocator);
-            },
-
-            .truncatewords => {
-                if (filter.args.len >= 1) {
-                    const count_val = try ctx.evaluate(filter.args[0]);
-                    const count = @as(usize, @intFromFloat(try count_val.toNumber()));
-                    const ellipsis = if (filter.args.len >= 2) blk: {
-                        const e_val = try ctx.evaluate(filter.args[1]);
-                        break :blk try e_val.toString(allocator);
-                    } else try allocator.dupe(u8, "...");
-                    defer allocator.free(ellipsis);
-                    return try string_filters.truncatewords(allocator, value, count, ellipsis);
-                }
-                return try value.clone(allocator);
-            },
-
-            .strip_html => return try string_filters.strip_html(allocator, value),
-            .strip_newlines => return try string_filters.strip_newlines(allocator, value),
-            .newline_to_br => return try string_filters.newline_to_br(allocator, value),
-            .escape => return try string_filters.escape(allocator, value),
-            .url_encode => return try string_filters.url_encode(allocator, value),
-            .url_decode => return try string_filters.url_decode(allocator, value),
+            .upcase => string_filters.upcase(a, value),
+            .downcase => string_filters.downcase(a, value),
+            .capitalize => string_filters.capitalize(a, value),
+            // `Integer#size` is its width in bytes, which Liquid exposes.
+            .size => if (value == .integer) Value{ .integer = 8 } else string_filters.size(value),
+            .strip => string_filters.strip(a, value),
+            .lstrip => string_filters.lstrip(a, value),
+            .rstrip => string_filters.rstrip(a, value),
+            .squish => string_filters.squish(a, value),
+            .replace => string_filters.replace(a, value, try args.arg(0), try args.arg(1)),
+            .replace_first => string_filters.replace_first(a, value, try args.arg(0), try args.arg(1)),
+            .replace_last => string_filters.replace_last(a, value, try args.arg(0), try args.arg(1)),
+            .remove => string_filters.remove(a, value, try args.arg(0)),
+            .remove_first => string_filters.remove_first(a, value, try args.arg(0)),
+            .remove_last => string_filters.remove_last(a, value, try args.arg(0)),
+            .split => string_filters.split(a, value, try args.arg(0)),
+            .append => string_filters.append(a, value, try args.arg(0)),
+            .prepend => string_filters.prepend(a, value, try args.arg(0)),
+            .slice => string_filters.slice(a, value, try args.arg(0), try args.opt(1)),
+            .truncate => string_filters.truncate(a, value, try args.opt(0), try args.opt(1)),
+            .truncatewords => string_filters.truncatewords(a, value, try args.opt(0), try args.opt(1)),
+            .strip_html => string_filters.strip_html(a, value),
+            .strip_newlines => string_filters.strip_newlines(a, value),
+            .newline_to_br => string_filters.newline_to_br(a, value),
+            .escape => string_filters.escape(a, value),
+            .escape_once => string_filters.escape_once(a, value),
+            .url_encode => string_filters.url_encode(a, value),
+            .url_decode => string_filters.url_decode(a, value),
+            .base64_encode => string_filters.base64_encode(a, value),
+            .base64_decode => string_filters.base64_decode(a, value),
+            .base64_url_safe_encode => string_filters.base64_url_safe_encode(a, value),
+            .base64_url_safe_decode => string_filters.base64_url_safe_decode(a, value),
 
             // Array filters
-            .join => {
-                if (filter.args.len >= 1) {
-                    const sep_val = try ctx.evaluate(filter.args[0]);
-                    const sep = try sep_val.toString(allocator);
-                    defer allocator.free(sep);
-                    return try array_filters.join(allocator, value, sep);
-                }
-                return try array_filters.join(allocator, value, ", ");
-            },
-
-            .reverse => return try array_filters.reverse(allocator, value),
-
-            .sort => {
-                if (filter.args.len >= 1) {
-                    const prop_val = try ctx.evaluate(filter.args[0]);
-                    const prop = try prop_val.toString(allocator);
-                    defer allocator.free(prop);
-                    return try array_filters.sort(allocator, value, prop);
-                }
-                return try array_filters.sort(allocator, value, null);
-            },
-
-            .group_by => {
-                if (filter.args.len >= 1) {
-                    const prop_val = try ctx.evaluate(filter.args[0]);
-                    const prop = try prop_val.toString(allocator);
-                    defer allocator.free(prop);
-                    return try array_filters.group_by(allocator, value, prop);
-                }
-                return try value.clone(allocator);
-            },
-
-            .first => return try array_filters.first(allocator, value),
-            .last => return try array_filters.last(allocator, value),
-
-            .map => {
-                if (filter.args.len >= 1) {
-                    const prop_val = try ctx.evaluate(filter.args[0]);
-                    const prop = try prop_val.toString(allocator);
-                    defer allocator.free(prop);
-                    return try array_filters.map(allocator, value, prop);
-                }
-                return try value.clone(allocator);
-            },
-
-            .where => {
-                if (filter.args.len >= 1) {
-                    const prop_val = try ctx.evaluate(filter.args[0]);
-                    const prop = try prop_val.toString(allocator);
-                    defer allocator.free(prop);
-                    const match_val = if (filter.args.len >= 2) try ctx.evaluate(filter.args[1]) else null;
-                    return try array_filters.where(allocator, value, prop, match_val);
-                }
-                return try value.clone(allocator);
-            },
-
-            .concat => {
-                if (filter.args.len >= 1) {
-                    const other = try ctx.evaluate(filter.args[0]);
-                    return try array_filters.concat(allocator, value, other);
-                }
-                return try value.clone(allocator);
-            },
-
-            .compact => return try array_filters.compact(allocator, value),
-            .uniq => return try array_filters.uniq(allocator, value),
-
-            .slice => {
-                if (filter.args.len >= 1) {
-                    const start_val = try ctx.evaluate(filter.args[0]);
-                    const start = @as(i64, @intFromFloat(try start_val.toNumber()));
-                    const length = if (filter.args.len >= 2) blk: {
-                        const len_val = try ctx.evaluate(filter.args[1]);
-                        break :blk @as(usize, @intFromFloat(try len_val.toNumber()));
-                    } else null;
-                    return try array_filters.slice(allocator, value, start, length);
-                }
-                return try value.clone(allocator);
-            },
+            .join => array_filters.join(a, value, try args.opt(0)),
+            .first => array_filters.first(a, value),
+            .last => array_filters.last(value),
+            .reverse => array_filters.reverse(a, value),
+            .concat => array_filters.concat(a, value, try args.arg(0)),
+            .sort => array_filters.sort(a, value, try args.opt(0)),
+            .sort_natural => array_filters.sort_natural(a, value, try args.opt(0)),
+            .uniq => array_filters.uniq(a, value, try args.opt(0)),
+            .compact => array_filters.compact(a, value, try args.opt(0)),
+            .map => array_filters.map(a, value, try args.arg(0)),
+            .sum => array_filters.sum(a, value, try args.opt(0)),
+            .where => array_filters.where(a, value, try args.arg(0), try args.opt(1)),
+            .reject => array_filters.reject(a, value, try args.arg(0), try args.opt(1)),
+            .has => array_filters.has(a, value, try args.arg(0), try args.opt(1)),
+            .find => array_filters.find(a, value, try args.arg(0), try args.opt(1)),
+            .find_index => array_filters.find_index(a, value, try args.arg(0), try args.opt(1)),
+            .group_by => array_filters.group_by(a, value, try args.arg(0)),
 
             // General filters
-            .default => {
-                if (filter.args.len >= 1) {
-                    const default_val = try ctx.evaluate(filter.args[0]);
-                    const default_str = try default_val.toString(allocator);
-                    defer allocator.free(default_str);
-                    return try general_filters.default(allocator, value, default_str);
-                }
-                return try value.clone(allocator);
+            .default => blk: {
+                const allow_false = if (filter.namedArg("allow_false")) |e| (try ctx.evaluate(e)).isTruthy() else false;
+                const fallback = (try args.opt(0)) orelse Value{ .string = "" };
+                break :blk general_filters.default(value, fallback, allow_false);
             },
-
-            .date => {
-                if (filter.args.len >= 1) {
-                    const format_val = try ctx.evaluate(filter.args[0]);
-                    const format = try format_val.toString(allocator);
-                    defer allocator.free(format);
-                    return try general_filters.date(allocator, value, format);
-                }
-                return try value.clone(allocator);
-            },
-
-            .date_to_string => return try general_filters.date_to_string(allocator, value),
-            .date_to_long_string => return try general_filters.date_to_long_string(allocator, value),
+            .date => date_filter.date(a, value, try args.arg(0), ctx.now),
+            .date_to_string => general_filters.date_to_string(a, value, ctx.now),
+            .date_to_long_string => general_filters.date_to_long_string(a, value, ctx.now),
 
             // Math filters
-            .plus => {
-                if (filter.args.len >= 1) {
-                    const operand = try (try ctx.evaluate(filter.args[0])).toNumber();
-                    return try math_filters.plus(allocator, value, operand);
-                }
-                return try value.clone(allocator);
-            },
+            .plus => math_filters.plus(value, try args.arg(0)),
+            .minus => math_filters.minus(value, try args.arg(0)),
+            .times => math_filters.times(value, try args.arg(0)),
+            .divided_by => math_filters.divided_by(value, try args.arg(0)),
+            .modulo => math_filters.modulo(value, try args.arg(0)),
+            .abs => math_filters.abs(value),
+            .ceil => math_filters.ceil(value),
+            .floor => math_filters.floor(value),
+            .round => math_filters.round(value, try args.opt(0)),
+            .at_least => math_filters.at_least(value, try args.arg(0)),
+            .at_most => math_filters.at_most(value, try args.arg(0)),
 
-            .minus => {
-                if (filter.args.len >= 1) {
-                    const operand = try (try ctx.evaluate(filter.args[0])).toNumber();
-                    return try math_filters.minus(allocator, value, operand);
-                }
-                return try value.clone(allocator);
-            },
-
-            .times => {
-                if (filter.args.len >= 1) {
-                    const operand = try (try ctx.evaluate(filter.args[0])).toNumber();
-                    return try math_filters.times(allocator, value, operand);
-                }
-                return try value.clone(allocator);
-            },
-
-            .divided_by => {
-                if (filter.args.len >= 1) {
-                    const operand = try (try ctx.evaluate(filter.args[0])).toNumber();
-                    return try math_filters.divided_by(allocator, value, operand);
-                }
-                return try value.clone(allocator);
-            },
-
-            .modulo => {
-                if (filter.args.len >= 1) {
-                    const operand = try (try ctx.evaluate(filter.args[0])).toNumber();
-                    return try math_filters.modulo(allocator, value, operand);
-                }
-                return try value.clone(allocator);
-            },
-
-            .abs => return try math_filters.abs(allocator, value),
-            .ceil => return try math_filters.ceil(allocator, value),
-            .floor => return try math_filters.floor(allocator, value),
-
-            .round => {
-                if (filter.args.len >= 1) {
-                    const decimals_val = try ctx.evaluate(filter.args[0]);
-                    const decimals = @as(usize, @intFromFloat(try decimals_val.toNumber()));
-                    return try math_filters.round(allocator, value, decimals);
-                }
-                return try math_filters.round(allocator, value, null);
-            },
-
-            .at_least => {
-                if (filter.args.len >= 1) {
-                    const minimum = try (try ctx.evaluate(filter.args[0])).toNumber();
-                    return try math_filters.at_least(allocator, value, minimum);
-                }
-                return try value.clone(allocator);
-            },
-
-            .at_most => {
-                if (filter.args.len >= 1) {
-                    const maximum = try (try ctx.evaluate(filter.args[0])).toNumber();
-                    return try math_filters.at_most(allocator, value, maximum);
-                }
-                return try value.clone(allocator);
-            },
-
-            // Unknown filter - check custom filters
-            .unknown => {
-                if (self.custom_filters.get(filter.name)) |custom_fn| {
-                    return try custom_fn(allocator, ctx, value, filter.args);
-                }
-                // No custom filter found - return value unchanged
-                return try value.clone(allocator);
-            },
-        }
+            // Not built in: a custom filter, or the value unchanged.
+            .unknown => if (self.custom_filters.get(filter.name)) |custom_fn|
+                custom_fn(allocator, ctx, value, filter.args)
+            else
+                value,
+        };
     }
 };
 
@@ -2022,17 +1811,17 @@ test "Template - sort filter with property" {
     // Create array of objects with dates
     var items = try arena.alloc(Value, 3);
 
-    var item1 = std.StringHashMap(Value).init(arena);
+    var item1 = Value.Object.init(arena);
     try item1.put("name", Value{ .string = "First" });
     try item1.put("date", Value{ .string = "2024-03-01" });
     items[0] = Value{ .object = item1 };
 
-    var item2 = std.StringHashMap(Value).init(arena);
+    var item2 = Value.Object.init(arena);
     try item2.put("name", Value{ .string = "Second" });
     try item2.put("date", Value{ .string = "2024-01-15" });
     items[1] = Value{ .object = item2 };
 
-    var item3 = std.StringHashMap(Value).init(arena);
+    var item3 = Value.Object.init(arena);
     try item3.put("name", Value{ .string = "Third" });
     try item3.put("date", Value{ .string = "2024-02-20" });
     items[2] = Value{ .object = item3 };

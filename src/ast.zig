@@ -91,6 +91,21 @@ pub const Condition = struct {
 pub const Filter = struct {
     name: []const u8,
     args: []Expression,
+    /// Keyword arguments, e.g. `allow_false: true` in `default: 'x', allow_false: true`.
+    named_args: []NamedArg = &.{},
+
+    pub const NamedArg = struct {
+        name: []const u8,
+        value: Expression,
+    };
+
+    /// The keyword argument called `name`, if given.
+    pub fn namedArg(self: Filter, name: []const u8) ?Expression {
+        for (self.named_args) |arg| {
+            if (std.mem.eql(u8, arg.name, name)) return arg.value;
+        }
+        return null;
+    }
 
     pub fn deinit(self: *Filter, allocator: Allocator) void {
         allocator.free(self.name);
@@ -98,6 +113,11 @@ pub const Filter = struct {
             arg.deinit(allocator);
         }
         allocator.free(self.args);
+        for (self.named_args) |*arg| {
+            allocator.free(arg.name);
+            arg.value.deinit(allocator);
+        }
+        allocator.free(self.named_args);
     }
 };
 
@@ -105,7 +125,7 @@ pub const Filter = struct {
 const testing = std.testing;
 
 test "Expression - literal" {
-    var expr = Expression{ .literal = Value{ .number = 42 } };
+    var expr = Expression{ .literal = Value{ .integer = 42 } };
     defer expr.deinit(testing.allocator);
 }
 
@@ -120,10 +140,10 @@ test "VariablePath - simple" {
 
 test "Range - basic" {
     const start = try testing.allocator.create(Expression);
-    start.* = Expression{ .literal = Value{ .number = 1 } };
+    start.* = Expression{ .literal = Value{ .integer = 1 } };
 
     const end = try testing.allocator.create(Expression);
-    end.* = Expression{ .literal = Value{ .number = 5 } };
+    end.* = Expression{ .literal = Value{ .integer = 5 } };
 
     const range = Range{
         .start = start,

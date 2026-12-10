@@ -6,6 +6,7 @@ const std = @import("std");
 // Public API exports
 pub const Template = @import("template.zig").Template;
 pub const CustomFilterFn = @import("template.zig").CustomFilterFn;
+pub const errorMessage = @import("template.zig").errorMessage;
 pub const Value = @import("value.zig").Value;
 pub const Context = @import("context.zig").Context;
 pub const Expression = @import("ast.zig").Expression;
@@ -25,4 +26,9 @@ test {
     _ = @import("context.zig");
     _ = @import("template.zig");
     _ = @import("filters/string.zig");
+    _ = @import("filters/array.zig");
+    _ = @import("filters/math.zig");
+    _ = @import("filters/general.zig");
+    _ = @import("filters/date.zig");
+    _ = @import("filters/common.zig");
 }

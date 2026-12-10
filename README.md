@@ -47,7 +47,7 @@ read ./liquid-specs/README.md for more info.
 const std = @import("std");
 const liquid = @import("src/root.zig");
 
-var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+var gpa = std.heap.DebugAllocator(.{}).init;
 defer _ = gpa.deinit();
 const allocator = gpa.allocator();
 
@@ -112,7 +112,7 @@ fn quote(
 }
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa = std.heap.DebugAllocator(.{}).init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 

@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Value = @import("value.zig").Value;
+const value_mod = @import("value.zig");
+const Value = value_mod.Value;
 const Expression = @import("ast.zig").Expression;
 const VariablePath = @import("ast.zig").VariablePath;
 const Lookup = @import("ast.zig").Lookup;
@@ -11,6 +12,9 @@ const Condition = @import("ast.zig").Condition;
 pub const Context = struct {
     allocator: Allocator,
     scopes: std.ArrayList(std.StringHashMap(Value)),
+    /// The current time (Unix seconds) for `'now'` / `'today'` in date filters.
+    /// When null, those dates are left as they are.
+    now: ?i64 = null,
 
     pub fn init(allocator: Allocator) !Context {
         var scopes = std.ArrayList(std.StringHashMap(Value)).empty;
@@ -118,7 +122,7 @@ pub const Context = struct {
                 var idx: usize = 0;
                 var current = start_int;
                 while (current <= end_int) : (current += 1) {
-                    values[idx] = Value{ .number = @as(f64, @floatFromInt(current)) };
+                    values[idx] = Value{ .integer = current };
                     idx += 1;
                 }
 
@@ -163,20 +167,18 @@ pub const Context = struct {
                         }
                         // Special properties for hashes
                         if (std.mem.eql(u8, prop_name, "size")) {
-                            return Value{ .number = @as(f64, @floatFromInt(obj.count())) };
+                            return Value{ .integer = @intCast(obj.count()) };
                         }
                         if (std.mem.eql(u8, prop_name, "first")) {
+                            // Ruby's Hash#first: the first [key, value] pair.
                             var it = obj.iterator();
                             if (it.next()) |entry| {
-                                const key = entry.key_ptr.*;
-                                const val_str = try entry.value_ptr.*.toString(self.allocator);
-                                defer self.allocator.free(val_str);
-                                const result = try self.allocator.alloc(u8, key.len + val_str.len);
-                                @memcpy(result[0..key.len], key);
-                                @memcpy(result[key.len..], val_str);
-                                return Value{ .string = result };
+                                const pair = try self.allocator.alloc(Value, 2);
+                                pair[0] = Value{ .string = try self.allocator.dupe(u8, entry.key_ptr.*) };
+                                pair[1] = try entry.value_ptr.*.clone(self.allocator);
+                                return Value{ .array = pair };
                             }
-                            return Value{ .string = try self.allocator.dupe(u8, "") };
+                            return Value{ .nil = {} };
                         }
                         if (std.mem.eql(u8, prop_name, "last")) {
                             return Value{ .string = try self.allocator.dupe(u8, "") };
@@ -186,7 +188,7 @@ pub const Context = struct {
                     // Special properties for arrays
                     .array => |arr| {
                         if (std.mem.eql(u8, prop_name, "size") or std.mem.eql(u8, prop_name, "length")) {
-                            return Value{ .number = @as(f64, @floatFromInt(arr.len)) };
+                            return Value{ .integer = @intCast(arr.len) };
                         }
                         if (std.mem.eql(u8, prop_name, "first") and arr.len > 0) {
                             return try arr[0].clone(self.allocator);
@@ -199,7 +201,20 @@ pub const Context = struct {
                     // Special properties for strings
                     .string => |s| {
                         if (std.mem.eql(u8, prop_name, "size") or std.mem.eql(u8, prop_name, "length")) {
-                            return Value{ .number = @as(f64, @floatFromInt(s.len)) };
+                            return Value{ .integer = @intCast(value_mod.utf8Length(s)) };
+                        }
+                        // Like ActiveSupport: the first/last character, or "".
+                        if (std.mem.eql(u8, prop_name, "first")) {
+                            const n = if (s.len > 0) value_mod.utf8CharLen(s, 0) else 0;
+                            return Value{ .string = try self.allocator.dupe(u8, s[0..n]) };
+                        }
+                        if (std.mem.eql(u8, prop_name, "last")) {
+                            var start = s.len;
+                            while (start > 0) {
+                                start -= 1;
+                                if (s[start] & 0xC0 != 0x80) break;
+                            }
+                            return Value{ .string = try self.allocator.dupe(u8, s[start..]) };
                         }
                         return Value{ .nil = {} };
                     },
@@ -312,19 +327,19 @@ test "Context - scope stack" {
     var ctx = try Context.init(testing.allocator);
     defer ctx.deinit();
 
-    try ctx.set("x", Value{ .number = 1 });
+    try ctx.set("x", Value{ .integer = 1 });
 
     try ctx.push();
-    try ctx.set("y", Value{ .number = 2 });
+    try ctx.set("y", Value{ .integer = 2 });
 
     // Both variables visible in inner scope
-    try testing.expectEqual(@as(f64, 1), ctx.get("x").?.number);
-    try testing.expectEqual(@as(f64, 2), ctx.get("y").?.number);
+    try testing.expectEqual(@as(i64, 1), ctx.get("x").?.integer);
+    try testing.expectEqual(@as(i64, 2), ctx.get("y").?.integer);
 
     ctx.pop();
 
     // Only x visible after popping inner scope
-    try testing.expectEqual(@as(f64, 1), ctx.get("x").?.number);
+    try testing.expectEqual(@as(i64, 1), ctx.get("x").?.integer);
     try testing.expect(ctx.get("y") == null);
 }
 
@@ -332,18 +347,18 @@ test "Context - evaluate literal" {
     var ctx = try Context.init(testing.allocator);
     defer ctx.deinit();
 
-    const expr = Expression{ .literal = Value{ .number = 42 } };
+    const expr = Expression{ .literal = Value{ .integer = 42 } };
     var result = try ctx.evaluate(expr);
     defer result.deinit(testing.allocator);
 
-    try testing.expectEqual(@as(f64, 42), result.number);
+    try testing.expectEqual(@as(i64, 42), result.integer);
 }
 
 test "Context - evaluate variable" {
     var ctx = try Context.init(testing.allocator);
     defer ctx.deinit();
 
-    try ctx.set("age", Value{ .number = 25 });
+    try ctx.set("age", Value{ .integer = 25 });
 
     const name_str = try testing.allocator.dupe(u8, "age");
     const var_path = VariablePath{
@@ -357,7 +372,7 @@ test "Context - evaluate variable" {
         testing.allocator.free(name_str);
     }
 
-    try testing.expectEqual(@as(f64, 25), result.number);
+    try testing.expectEqual(@as(i64, 25), result.integer);
 }
 
 test "Context - evaluate range" {
@@ -365,9 +380,9 @@ test "Context - evaluate range" {
     defer ctx.deinit();
 
     const start = try testing.allocator.create(Expression);
-    start.* = Expression{ .literal = Value{ .number = 1 } };
+    start.* = Expression{ .literal = Value{ .integer = 1 } };
     const end = try testing.allocator.create(Expression);
-    end.* = Expression{ .literal = Value{ .number = 5 } };
+    end.* = Expression{ .literal = Value{ .integer = 5 } };
 
     const expr = Expression{
         .range = .{
@@ -385,6 +400,6 @@ test "Context - evaluate range" {
 
     try testing.expect(result == .array);
     try testing.expectEqual(@as(usize, 5), result.array.len);
-    try testing.expectEqual(@as(f64, 1), result.array[0].number);
-    try testing.expectEqual(@as(f64, 5), result.array[4].number);
+    try testing.expectEqual(@as(i64, 1), result.array[0].integer);
+    try testing.expectEqual(@as(i64, 5), result.array[4].integer);
 }

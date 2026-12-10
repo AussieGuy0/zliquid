@@ -68,10 +68,16 @@ pub const Parser = struct {
             // Number literal: 42 or 3.14
             .number => {
                 self.pos += 1;
+                if (std.mem.indexOfScalar(u8, token.value, '.') == null) {
+                    const int = std.fmt.parseInt(i64, token.value, 10) catch {
+                        return ParserError.InvalidNumber;
+                    };
+                    return Expression{ .literal = Value{ .integer = int } };
+                }
                 const num = std.fmt.parseFloat(f64, token.value) catch {
                     return ParserError.InvalidNumber;
                 };
-                return Expression{ .literal = Value{ .number = num } };
+                return Expression{ .literal = Value{ .float = num } };
             },
             // Range: (1..5)
             .open_round => {
@@ -218,24 +224,35 @@ pub const Parser = struct {
             const filter_name = try self.allocator.dupe(u8, self.tokens[self.pos].value);
             self.pos += 1;
 
-            // Optional arguments after :
+            // Optional arguments after `:`, separated by commas. `name: value`
+            // arguments are keyword arguments.
             var args = std.ArrayList(Expression).empty;
+            var named_args = std.ArrayList(Filter.NamedArg).empty;
             if (self.pos < self.tokens.len and self.tokens[self.pos].type == .colon) {
                 self.pos += 1; // consume :
 
-                // Parse first argument
-                try args.append(self.allocator, try self.parseExpression());
+                while (self.pos < self.tokens.len and self.tokens[self.pos].type != .pipe and self.tokens[self.pos].type != .end_of_string) {
+                    const is_named = self.pos + 1 < self.tokens.len and
+                        self.tokens[self.pos].type == .identifier and
+                        self.tokens[self.pos + 1].type == .colon;
+                    if (is_named) {
+                        const name = try self.allocator.dupe(u8, self.tokens[self.pos].value);
+                        self.pos += 2; // consume name and :
+                        try named_args.append(self.allocator, .{ .name = name, .value = try self.parseExpression() });
+                    } else {
+                        try args.append(self.allocator, try self.parseExpression());
+                    }
 
-                // Parse additional arguments separated by commas
-                while (self.pos < self.tokens.len and self.tokens[self.pos].type == .comma) {
-                    self.pos += 1; // consume ,
-                    try args.append(self.allocator, try self.parseExpression());
+                    if (self.pos < self.tokens.len and self.tokens[self.pos].type == .comma) {
+                        self.pos += 1; // consume ,
+                    } else break;
                 }
             }
 
             try filters.append(self.allocator, Filter{
                 .name = filter_name,
                 .args = try args.toOwnedSlice(self.allocator),
+                .named_args = try named_args.toOwnedSlice(self.allocator),
             });
         }
 
@@ -323,8 +340,8 @@ test "Parser - number literal" {
     defer expr.deinit(testing.allocator);
 
     try testing.expect(expr == .literal);
-    try testing.expect(expr.literal == .number);
-    try testing.expectEqual(@as(f64, 42), expr.literal.number);
+    try testing.expect(expr.literal == .integer);
+    try testing.expectEqual(@as(i64, 42), expr.literal.integer);
 }
 
 test "Parser - range" {
@@ -338,8 +355,8 @@ test "Parser - range" {
     try testing.expect(expr == .range);
     try testing.expect(expr.range.start.* == .literal);
     try testing.expect(expr.range.end.* == .literal);
-    try testing.expectEqual(@as(f64, 1), expr.range.start.literal.number);
-    try testing.expectEqual(@as(f64, 5), expr.range.end.literal.number);
+    try testing.expectEqual(@as(i64, 1), expr.range.start.literal.integer);
+    try testing.expectEqual(@as(i64, 5), expr.range.end.literal.integer);
 }
 
 test "Parser - condition" {
@@ -354,7 +371,7 @@ test "Parser - condition" {
     try testing.expectEqualStrings("age", cond.left.variable.name);
     try testing.expectEqualStrings(">=", cond.operator.?);
     try testing.expect(cond.right.? == .literal);
-    try testing.expectEqual(@as(f64, 18), cond.right.?.literal.number);
+    try testing.expectEqual(@as(i64, 18), cond.right.?.literal.integer);
 }
 
 test "Parser - filters" {
