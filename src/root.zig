@@ -6,6 +6,9 @@ const std = @import("std");
 // Public API exports
 pub const Template = @import("template.zig").Template;
 pub const CustomFilterFn = @import("template.zig").CustomFilterFn;
+pub const CustomTag = @import("template.zig").CustomTag;
+/// Date parsing and Ruby-style strftime, as used by the `date` filter.
+pub const date = @import("filters/date.zig");
 pub const errorMessage = @import("template.zig").errorMessage;
 pub const FileSystem = @import("file_system.zig").FileSystem;
 pub const MapFileSystem = @import("file_system.zig").MapFileSystem;

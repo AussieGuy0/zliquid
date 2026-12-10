@@ -73,6 +73,8 @@ pub const Node = union(enum) {
     ifchanged: []Node,
     /// `{% include %}` or `{% render %}`
     partial: Partial,
+    /// A tag registered with `Template.registerTag`.
+    custom: CustomTagNode,
 
     pub fn deinit(self: Node, allocator: Allocator) void {
         switch (self) {
@@ -93,6 +95,10 @@ pub const Node = union(enum) {
             .cycle => |cyc| cyc.deinit(allocator),
             .tablerow => |t| t.deinit(allocator),
             .partial => |p| p.deinit(allocator),
+            .custom => |c| if (c.body) |body| {
+                for (body) |n| n.deinit(allocator);
+                allocator.free(body);
+            },
             .block, .ifchanged => |nodes| {
                 for (nodes) |n| n.deinit(allocator);
                 allocator.free(nodes);
@@ -219,6 +225,33 @@ pub const CustomFilterFn = *const fn (
     args: []Expression,
 ) anyerror!Value;
 
+/// A tag provided by the host program, registered with `Template.registerTag`.
+pub const CustomTag = struct {
+    /// Passed back to `render` unchanged, e.g. a pointer to host state.
+    data: ?*anyopaque = null,
+    /// A block tag (`{% name %}...{% endname %}`) instead of a single tag.
+    block: bool = false,
+    /// Produce the tag's output. `markup` is the tag's text after its name,
+    /// trimmed. For a block tag, `body` is the block's content rendered in
+    /// the current context; for a single tag it is null. Allocate the result
+    /// with `allocator` (the render arena) or return static data.
+    render: *const fn (
+        data: ?*anyopaque,
+        allocator: Allocator,
+        ctx: *Context,
+        markup: []const u8,
+        body: ?[]const u8,
+    ) anyerror![]const u8,
+};
+
+/// A custom tag in a parsed template.
+pub const CustomTagNode = struct {
+    tag: *const CustomTag,
+    markup: []const u8,
+    /// The block's nodes, for block tags.
+    body: ?[]Node = null,
+};
+
 /// The Liquid-style message for an error returned by `render`/`renderWithContext`,
 /// e.g. "divided by 0" (Liquid prefixes it with "Liquid error: ").
 pub fn errorMessage(err: anyerror) []const u8 {
@@ -249,6 +282,8 @@ pub const Template = struct {
     nodes: []Node,
     parse_arena: std.heap.ArenaAllocator,
     custom_filters: std.StringHashMapUnmanaged(CustomFilterFn),
+    /// Tags registered with `registerTag`, by name. Owned by the template.
+    custom_tags: std.StringHashMapUnmanaged(*CustomTag) = .empty,
     /// Where `{% include %}` and `{% render %}` load partials from. Without
     /// one, those tags fail with error.IncludesNotAllowed.
     file_system: ?FileSystem = null,
@@ -282,7 +317,34 @@ pub const Template = struct {
         try self.custom_filters.put(self.allocator, name, filter_fn);
     }
 
+    /// Register a custom tag. A registered name takes precedence over a
+    /// built-in tag of the same name.
+    pub fn registerTag(self: *Template, name: []const u8, tag: CustomTag) !void {
+        const copy = try self.allocator.create(CustomTag);
+        errdefer self.allocator.destroy(copy);
+        copy.* = tag;
+        const gop = try self.custom_tags.getOrPut(self.allocator, name);
+        if (gop.found_existing) self.allocator.destroy(gop.value_ptr.*);
+        gop.value_ptr.* = copy;
+    }
+
+    /// Use the custom filters and tags of `other` too (e.g. for partials).
+    /// Registrations already made on this template win.
+    pub fn inheritExtensions(self: *Template, other: *const Template) !void {
+        var fit = other.custom_filters.iterator();
+        while (fit.next()) |e| {
+            if (!self.custom_filters.contains(e.key_ptr.*)) try self.custom_filters.put(self.allocator, e.key_ptr.*, e.value_ptr.*);
+        }
+        var tit = other.custom_tags.iterator();
+        while (tit.next()) |e| {
+            if (!self.custom_tags.contains(e.key_ptr.*)) try self.registerTag(e.key_ptr.*, e.value_ptr.*.*);
+        }
+    }
+
     pub fn deinit(self: *Template) void {
+        var tit = self.custom_tags.valueIterator();
+        while (tit.next()) |t| self.allocator.destroy(t.*);
+        self.custom_tags.deinit(self.allocator);
         self.custom_filters.deinit(self.allocator);
         self.parse_arena.deinit();
     }
@@ -497,6 +559,22 @@ pub const Template = struct {
 
         // Find the tag name
         const tag_name = try self.getTagName(arena, content);
+
+        // Tags registered by the host program.
+        if (self.custom_tags.get(tag_name)) |tag| {
+            index.* += 1;
+            const markup = try arena.dupe(u8, std.mem.trim(u8, trimmed[tag_name.len..], " \t\r\n"));
+            if (!tag.block) return Node{ .custom = .{ .tag = tag, .markup = markup } };
+            const end_name = try std.fmt.allocPrint(arena, "end{s}", .{tag_name});
+            const stop_tags = [_][]const u8{end_name};
+            const body = try self.parseNodesUntil(arena, tokens, index, &stop_tags);
+            if (index.* < tokens.len and tokens[index.*].type == .tag_start) {
+                index.* += 1;
+            } else if (self.strict) {
+                return self.syntaxError(null, "'{s}' tag was never closed", .{tag_name});
+            }
+            return Node{ .custom = .{ .tag = tag, .markup = markup, .body = body } };
+        }
 
         // Dispatch to appropriate tag parser
         if (std.mem.eql(u8, tag_name, "assign")) {
@@ -1257,7 +1335,7 @@ pub const Template = struct {
         if (self.inline_errors) ctx.inline_errors = true;
 
         // Partials loaded by include/render are parsed once per render.
-        var cache = PartialCache{ .allocator = self.allocator, .file_system = self.file_system, .strict = self.strict };
+        var cache = PartialCache{ .allocator = self.allocator, .file_system = self.file_system, .strict = self.strict, .parent = self };
         const owns_cache = ctx.partials == null;
         if (owns_cache) ctx.partials = &cache;
         defer if (owns_cache) {
@@ -1278,6 +1356,8 @@ pub const Template = struct {
         file_system: ?FileSystem,
         /// Parse partials in strict mode.
         strict: bool = false,
+        /// The template being rendered, whose custom tags and filters partials use.
+        parent: ?*const Template = null,
         entries: std.StringHashMapUnmanaged(Entry) = .empty,
         /// How many partials are being rendered inside each other.
         depth: usize = 0,
@@ -1319,6 +1399,7 @@ pub const Template = struct {
             template.* = Template.init(self.allocator);
             template.strict = self.strict;
             errdefer template.deinit();
+            if (self.parent) |parent| try template.inheritExtensions(parent);
             template.parse(source) catch |err| {
                 if (template.parse_error) |message| try ctx.setErrorDetail("{s}", .{message});
                 return err;
@@ -1580,6 +1661,17 @@ pub const Template = struct {
             },
             .raw => |raw| try output.appendSlice(arena, raw.getContent()),
             .comment => {},
+            .custom => |custom| {
+                var body: ?[]const u8 = null;
+                if (custom.body) |nodes| {
+                    var rendered = std.ArrayList(u8).empty;
+                    const interrupt = try self.renderNodes(arena, ctx, nodes, &rendered);
+                    if (interrupt != .none) return interrupt;
+                    body = rendered.items;
+                }
+                const out = try custom.tag.render(custom.tag.data, arena, ctx, custom.markup, body);
+                try output.appendSlice(arena, out);
+            },
             .increment => |inc| {
                 // Counters are separate from assigned variables; they start at 0.
                 const var_name = inc.getVariableName();
@@ -2666,4 +2758,36 @@ test "Template - wrong number of filter arguments" {
     defer tmpl.deinit();
     try tmpl.parse("{{ 'a' | upcase: 1 }}");
     try testing.expectError(error.WrongArgumentCount, tmpl.render(testing.allocator, .{}));
+}
+
+fn testShoutTag(data: ?*anyopaque, allocator: Allocator, ctx: *Context, markup: []const u8, body: ?[]const u8) anyerror![]const u8 {
+    _ = data;
+    const who = if (ctx.get("name")) |v| try v.toString(allocator) else "";
+    if (body) |b| return std.fmt.allocPrint(allocator, "[{s}|{s}|{s}]", .{ markup, who, b });
+    return std.fmt.allocPrint(allocator, "<{s}|{s}>", .{ markup, who });
+}
+
+test "Template - custom tags" {
+    var tmpl = Template.init(testing.allocator);
+    defer tmpl.deinit();
+    try tmpl.registerTag("shout", .{ .render = testShoutTag });
+    try tmpl.registerTag("wrap", .{ .render = testShoutTag, .block = true });
+    try tmpl.parse("a{% shout  hi there %}b{% wrap java %}x{{ name }}{% wrap in %}y{% endwrap %}{% endwrap %}c");
+    const output = try tmpl.render(testing.allocator, .{ .name = "bob" });
+    defer testing.allocator.free(output);
+    try testing.expectEqualStrings("a<hi there|bob>b[java|bob|xbob[in|bob|y]]c", output);
+}
+
+test "Template - custom tags in partials" {
+    var fs = @import("file_system.zig").MapFileSystem.init(testing.allocator);
+    defer fs.deinit();
+    try fs.put("p", "{% shout p %}");
+    var tmpl = Template.init(testing.allocator);
+    defer tmpl.deinit();
+    tmpl.file_system = fs.fileSystem();
+    try tmpl.registerTag("shout", .{ .render = testShoutTag });
+    try tmpl.parse("{% include 'p' %}");
+    const output = try tmpl.render(testing.allocator, .{ .name = "z" });
+    defer testing.allocator.free(output);
+    try testing.expectEqualStrings("<p|z>", output);
 }

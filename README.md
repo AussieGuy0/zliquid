@@ -130,6 +130,35 @@ pub fn main() !void {
 }
 ```
 
+## Custom Tags
+
+Tags can be added too: a `CustomTag` gives the function that renders the tag,
+and whether it is a block (with a body up to `{% end<name> %}`). The function
+gets the text after the tag's name (`markup`) and, for a block, its rendered
+body, and returns the tag's output. `data` is passed through to it.
+
+```zig
+// {% shout %}hello{% endshout %} renders HELLO!
+fn shout(
+    data: ?*anyopaque,
+    allocator: std.mem.Allocator,
+    ctx: *liquid.Context,
+    markup: []const u8,
+    body: ?[]const u8,
+) anyerror![]const u8 {
+    _ = data;
+    _ = ctx;
+    _ = markup;
+    const upper = try std.ascii.allocUpperString(allocator, body orelse "");
+    return std.fmt.allocPrint(allocator, "{s}!", .{upper});
+}
+
+try tmpl.registerTag("shout", .{ .block = true, .render = shout });
+```
+
+Partials rendered by `include` and `render` see the same custom tags and
+filters as the template that renders them.
+
 ## Drops
 
 A drop is a host object that templates read from on demand, like Ruby
