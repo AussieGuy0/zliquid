@@ -84,8 +84,8 @@ pub const Assign = struct {
             value = try applyFilter(template_self, allocator, ctx, value, filter);
         }
 
-        // Set the variable in the context
-        try ctx.set(self.variable_name, value);
+        // Assigned variables live in the outermost scope, so they survive loops.
+        try ctx.setGlobal(self.variable_name, value);
     }
 };
 

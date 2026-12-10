@@ -65,9 +65,19 @@ pub const Context = struct {
         }
     }
 
-    /// Set a variable in the current scope
+    /// Set a variable in the current (innermost) scope
     pub fn set(self: *Context, key: []const u8, value: Value) !void {
-        const current_scope = &self.scopes.items[self.scopes.items.len - 1];
+        try self.setIn(self.scopes.items.len - 1, key, value);
+    }
+
+    /// Set a variable in the outermost scope, so it outlives the blocks that
+    /// pushed scopes (Ruby Liquid's `assign`/`capture` behave this way).
+    pub fn setGlobal(self: *Context, key: []const u8, value: Value) !void {
+        try self.setIn(0, key, value);
+    }
+
+    fn setIn(self: *Context, scope_index: usize, key: []const u8, value: Value) !void {
+        const current_scope = &self.scopes.items[scope_index];
 
         // If key already exists, free old value
         if (current_scope.fetchRemove(key)) |kv| {
@@ -224,13 +234,18 @@ pub const Context = struct {
             .index => |idx_expr| {
                 // Index access: value[index]
                 const idx_value = try self.evaluate(idx_expr.*);
-                const idx_num = try idx_value.toNumber();
-                const idx = @as(usize, @intFromFloat(idx_num));
+
+                // `x["name"]` is the same lookup as `x.name` (including size/first/last).
+                if (idx_value == .string) return self.applyLookup(value, .{ .property = idx_value.string });
 
                 switch (value) {
                     .array => |arr| {
-                        if (idx < arr.len) {
-                            return try arr[idx].clone(self.allocator);
+                        // Only integer indexes; negative ones count from the end.
+                        if (idx_value != .integer) return Value{ .nil = {} };
+                        const len: i64 = @intCast(arr.len);
+                        const idx = if (idx_value.integer < 0) idx_value.integer + len else idx_value.integer;
+                        if (idx >= 0 and idx < len) {
+                            return try arr[@intCast(idx)].clone(self.allocator);
                         }
                         return Value{ .nil = {} };
                     },

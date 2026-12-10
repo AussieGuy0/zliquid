@@ -961,473 +961,170 @@ pub const Template = struct {
         // Use the context's allocator for temporary allocations
         const arena = ctx.allocator;
 
-        // Render nodes
         var output = std.ArrayList(u8).empty;
+        defer output.deinit(arena);
 
-        for (self.nodes) |node| {
+        // A `break`/`continue` outside any loop stops rendering, as in Ruby Liquid.
+        _ = try self.renderNodes(arena, ctx, self.nodes, &output);
+
+        // Copy output to caller's allocator
+        return try allocator.dupe(u8, output.items);
+    }
+
+    /// Set by `{% break %}`/`{% continue %}`; unwinds rendering to the nearest loop.
+    const Interrupt = enum { none, break_loop, continue_loop };
+
+    /// Render `nodes` into `output`, recursing into blocks. Returns the pending
+    /// interrupt, if a `break` or `continue` was hit.
+    fn renderNodes(
+        self: *const Template,
+        arena: Allocator,
+        ctx: *Context,
+        nodes: []const Node,
+        output: *std.ArrayList(u8),
+    ) anyerror!Interrupt {
+        for (nodes) |node| {
             switch (node) {
-                .text => |text| {
-                    try output.appendSlice(arena, text);
-                },
+                .text => |text| try output.appendSlice(arena, text),
                 .variable => |variable| {
-                    // Evaluate expression
                     var value = try ctx.evaluate(variable.expression);
-
-                    // Apply filters
                     for (variable.filters) |filter| {
                         value = try self.applyFilter(arena, ctx, value, filter);
                     }
-
-                    // Convert to string and append
-                    const str = try value.toOutput(arena);
-                    try output.appendSlice(arena, str);
+                    try output.appendSlice(arena, try value.toOutput(arena));
                 },
                 .assign => |assign_node| {
-                    // Execute assign (sets variable in context, no output)
                     try assign_node.execute(arena, ctx, self, Template.applyFilter);
                 },
                 .if_block => |if_block| {
-                    // Execute if block to determine which branch to render
-                    const selected_nodes = try if_block.execute(ctx);
-
-                    // If a branch matched, render its nodes
-                    if (selected_nodes) |nodes| {
-                        for (nodes) |branch_node| {
-                            switch (branch_node) {
-                                .text => |text| {
-                                    try output.appendSlice(arena, text);
-                                },
-                                .variable => |variable| {
-                                    var value = try ctx.evaluate(variable.expression);
-                                    for (variable.filters) |filter| {
-                                        value = try self.applyFilter(arena, ctx, value, filter);
-                                    }
-                                    const str = try value.toOutput(arena);
-                                    try output.appendSlice(arena, str);
-                                },
-                                .assign => |assign_node| {
-                                    try assign_node.execute(arena, ctx, self, Template.applyFilter);
-                                },
-                                .if_block => |nested_if| {
-                                    // Handle nested if blocks recursively
-                                    const nested_selected = try nested_if.execute(ctx);
-                                    if (nested_selected) |nested_nodes| {
-                                        // For simplicity, we'll need a helper to render nodes recursively
-                                        // For now, just handle one level of nesting
-                                        _ = nested_nodes;
-                                    }
-                                },
-                                .unless_block => |nested_unless| {
-                                    // Handle nested unless blocks recursively
-                                    const nested_selected = try nested_unless.execute(ctx);
-                                    if (nested_selected) |nested_nodes| {
-                                        _ = nested_nodes;
-                                    }
-                                },
-                                .case_block => |nested_case| {
-                                    const nested_selected = try nested_case.execute(ctx);
-                                    if (nested_selected) |nested_nodes| {
-                                        _ = nested_nodes;
-                                    }
-                                },
-                                .for_loop, .capture, .raw, .comment, .increment, .decrement, .cycle => {},
-                                .break_node => {},
-                                .continue_node => {},
-                            }
-                        }
+                    if (try if_block.execute(ctx)) |selected| {
+                        const interrupt = try self.renderNodes(arena, ctx, selected, output);
+                        if (interrupt != .none) return interrupt;
                     }
                 },
                 .unless_block => |unless_block| {
-                    // Execute unless block to determine which branch to render
-                    const selected_nodes = try unless_block.execute(ctx);
-
-                    // If a branch matched, render its nodes
-                    if (selected_nodes) |nodes| {
-                        for (nodes) |branch_node| {
-                            switch (branch_node) {
-                                .text => |text| {
-                                    try output.appendSlice(arena, text);
-                                },
-                                .variable => |variable| {
-                                    var value = try ctx.evaluate(variable.expression);
-                                    for (variable.filters) |filter| {
-                                        value = try self.applyFilter(arena, ctx, value, filter);
-                                    }
-                                    const str = try value.toOutput(arena);
-                                    try output.appendSlice(arena, str);
-                                },
-                                .assign => |assign_node| {
-                                    try assign_node.execute(arena, ctx, self, Template.applyFilter);
-                                },
-                                .if_block => |nested_if| {
-                                    const nested_selected = try nested_if.execute(ctx);
-                                    if (nested_selected) |nested_nodes| {
-                                        _ = nested_nodes;
-                                    }
-                                },
-                                .unless_block => |nested_unless| {
-                                    const nested_selected = try nested_unless.execute(ctx);
-                                    if (nested_selected) |nested_nodes| {
-                                        _ = nested_nodes;
-                                    }
-                                },
-                                .case_block => |nested_case| {
-                                    const nested_selected = try nested_case.execute(ctx);
-                                    if (nested_selected) |nested_nodes| {
-                                        _ = nested_nodes;
-                                    }
-                                },
-                                .for_loop, .capture, .raw, .comment, .increment, .decrement, .cycle => {},
-                                .break_node => {},
-                                .continue_node => {},
-                            }
-                        }
+                    if (try unless_block.execute(ctx)) |selected| {
+                        const interrupt = try self.renderNodes(arena, ctx, selected, output);
+                        if (interrupt != .none) return interrupt;
                     }
                 },
                 .case_block => |case_block| {
-                    // Execute case block to determine which branch to render
-                    const selected_nodes = try case_block.execute(ctx);
-
-                    // If a branch matched, render its nodes
-                    if (selected_nodes) |nodes| {
-                        for (nodes) |branch_node| {
-                            switch (branch_node) {
-                                .text => |text| {
-                                    try output.appendSlice(arena, text);
-                                },
-                                .variable => |variable| {
-                                    var value = try ctx.evaluate(variable.expression);
-                                    for (variable.filters) |filter| {
-                                        value = try self.applyFilter(arena, ctx, value, filter);
-                                    }
-                                    const str = try value.toOutput(arena);
-                                    try output.appendSlice(arena, str);
-                                },
-                                .assign => |assign_node| {
-                                    try assign_node.execute(arena, ctx, self, Template.applyFilter);
-                                },
-                                .if_block => |nested_if| {
-                                    const nested_selected = try nested_if.execute(ctx);
-                                    if (nested_selected) |nested_nodes| {
-                                        _ = nested_nodes;
-                                    }
-                                },
-                                .unless_block => |nested_unless| {
-                                    const nested_selected = try nested_unless.execute(ctx);
-                                    if (nested_selected) |nested_nodes| {
-                                        _ = nested_nodes;
-                                    }
-                                },
-                                .case_block => |nested_case| {
-                                    const nested_selected = try nested_case.execute(ctx);
-                                    if (nested_selected) |nested_nodes| {
-                                        _ = nested_nodes;
-                                    }
-                                },
-                                .for_loop, .capture, .raw, .comment, .increment, .decrement, .cycle => {},
-                                .break_node => {},
-                                .continue_node => {},
-                            }
-                        }
+                    if (try case_block.execute(ctx)) |selected| {
+                        const interrupt = try self.renderNodes(arena, ctx, selected, output);
+                        if (interrupt != .none) return interrupt;
                     }
                 },
                 .for_loop => |for_loop| {
-                    // Execute for loop to get iteration parameters
-                    const exec_result = try for_loop.execute(ctx, arena);
-
-                    switch (exec_result) {
-                        .empty => |maybe_else| {
-                            // Array is empty - render else nodes if present
-                            if (maybe_else) |else_nodes| {
-                                for (else_nodes) |else_node| {
-                                    // Recursively render else nodes (simplified - no break/continue here)
-                                    switch (else_node) {
-                                        .text => |text| try output.appendSlice(arena, text),
-                                        .variable => |variable| {
-                                            var value = try ctx.evaluate(variable.expression);
-                                            for (variable.filters) |filter| {
-                                                value = try self.applyFilter(arena, ctx, value, filter);
-                                            }
-                                            const str = try value.toOutput(arena);
-                                            try output.appendSlice(arena, str);
-                                        },
-                                        else => {},
-                                    }
-                                }
-                            }
-                        },
-                        .iterate => |iter_info| {
-                            defer arena.free(iter_info.items);
-
-                            // Calculate iteration range
-                            const length = iter_info.end_index - iter_info.start_index;
-
-                            // Iterate over items
-                            var i: usize = 0;
-                            while (i < length) : (i += 1) {
-                                // Calculate actual array index
-                                const actual_idx = if (iter_info.reversed)
-                                    iter_info.end_index - 1 - i
-                                else
-                                    iter_info.start_index + i;
-
-                                const item = iter_info.items[actual_idx];
-
-                                // Push new scope for loop iteration
-                                try ctx.push();
-                                defer ctx.pop();
-
-                                // Set loop variable
-                                try ctx.set(for_loop.getVariableName(), try item.clone(arena));
-
-                                // Set forloop special variable
-                                const forloop_var = ForloopVar{
-                                    .index = i + 1,
-                                    .index0 = i,
-                                    .first = i == 0,
-                                    .last = i == length - 1,
-                                    .length = length,
-                                    .rindex = length - i,
-                                    .rindex0 = length - i - 1,
-                                };
-                                try ctx.set("forloop", try forloop_var.toValue(arena));
-
-                                // Render loop body
-                                var should_break = false;
-                                var should_continue = false;
-                                for (for_loop.getBodyNodes()) |body_node| {
-                                    switch (body_node) {
-                                        .break_node => {
-                                            should_break = true;
-                                            break;
-                                        },
-                                        .continue_node => {
-                                            should_continue = true;
-                                            break;
-                                        },
-                                        .text => |text| try output.appendSlice(arena, text),
-                                        .variable => |variable| {
-                                            var value = try ctx.evaluate(variable.expression);
-                                            for (variable.filters) |filter| {
-                                                value = try self.applyFilter(arena, ctx, value, filter);
-                                            }
-                                            const str = try value.toOutput(arena);
-                                            try output.appendSlice(arena, str);
-                                        },
-                                        .assign => |assign_node| {
-                                            try assign_node.execute(arena, ctx, self, Template.applyFilter);
-                                        },
-                                        .if_block => |nested_if| {
-                                            const selected = try nested_if.execute(ctx);
-                                            if (selected) |nodes| {
-                                                for (nodes) |n| {
-                                                    switch (n) {
-                                                        .break_node => {
-                                                            should_break = true;
-                                                            break;
-                                                        },
-                                                        .continue_node => {
-                                                            should_continue = true;
-                                                            break;
-                                                        },
-                                                        .text => |text| try output.appendSlice(arena, text),
-                                                        .variable => |v| {
-                                                            var value = try ctx.evaluate(v.expression);
-                                                            for (v.filters) |filter| {
-                                                                value = try self.applyFilter(arena, ctx, value, filter);
-                                                            }
-                                                            const str = try value.toOutput(arena);
-                                                            try output.appendSlice(arena, str);
-                                                        },
-                                                        else => {},
-                                                    }
-                                                }
-                                            }
-                                            if (should_break or should_continue) break;
-                                        },
-                                        .for_loop => |nested_for| {
-                                            // Handle nested for loops
-                                            const nested_exec = try nested_for.execute(ctx, arena);
-                                            switch (nested_exec) {
-                                                .empty => {},
-                                                .iterate => |nested_iter| {
-                                                    defer arena.free(nested_iter.items);
-                                                    const nested_length = nested_iter.end_index - nested_iter.start_index;
-                                                    var nested_idx: usize = 0;
-                                                    while (nested_idx < nested_length) : (nested_idx += 1) {
-                                                        const nested_actual_idx = if (nested_iter.reversed) nested_iter.end_index - 1 - nested_idx else nested_iter.start_index + nested_idx;
-                                                        const nested_item = nested_iter.items[nested_actual_idx];
-
-                                                        try ctx.push();
-                                                        defer ctx.pop();
-
-                                                        try ctx.set(nested_for.getVariableName(), try nested_item.clone(arena));
-
-                                                        const nested_forloop_var = ForloopVar{
-                                                            .index = nested_idx + 1,
-                                                            .index0 = nested_idx,
-                                                            .first = nested_idx == 0,
-                                                            .last = nested_idx == nested_length - 1,
-                                                            .length = nested_length,
-                                                            .rindex = nested_length - nested_idx,
-                                                            .rindex0 = nested_length - nested_idx - 1,
-                                                        };
-                                                        try ctx.set("forloop", try nested_forloop_var.toValue(arena));
-
-                                                        for (nested_for.getBodyNodes()) |inner_node| {
-                                                            switch (inner_node) {
-                                                                .text => |text| try output.appendSlice(arena, text),
-                                                                .variable => |v| {
-                                                                    var value = try ctx.evaluate(v.expression);
-                                                                    for (v.filters) |filter| {
-                                                                        value = try self.applyFilter(arena, ctx, value, filter);
-                                                                    }
-                                                                    const str = try value.toOutput(arena);
-                                                                    try output.appendSlice(arena, str);
-                                                                },
-                                                                .for_loop => |third_level_for| {
-                                                                    // Handle third level nesting
-                                                                    const third_exec = try third_level_for.execute(ctx, arena);
-                                                                    switch (third_exec) {
-                                                                        .empty => {},
-                                                                        .iterate => |third_iter| {
-                                                                            defer arena.free(third_iter.items);
-                                                                            const third_length = third_iter.end_index - third_iter.start_index;
-                                                                            var third_idx: usize = 0;
-                                                                            while (third_idx < third_length) : (third_idx += 1) {
-                                                                                const third_actual_idx = if (third_iter.reversed) third_iter.end_index - 1 - third_idx else third_iter.start_index + third_idx;
-                                                                                const third_item = third_iter.items[third_actual_idx];
-
-                                                                                try ctx.push();
-                                                                                defer ctx.pop();
-
-                                                                                try ctx.set(third_level_for.getVariableName(), try third_item.clone(arena));
-
-                                                                                for (third_level_for.getBodyNodes()) |third_node| {
-                                                                                    switch (third_node) {
-                                                                                        .text => |text| try output.appendSlice(arena, text),
-                                                                                        .variable => |v| {
-                                                                                            var value = try ctx.evaluate(v.expression);
-                                                                                            for (v.filters) |filter| {
-                                                                                                value = try self.applyFilter(arena, ctx, value, filter);
-                                                                                            }
-                                                                                            const str = try value.toOutput(arena);
-                                                                                            try output.appendSlice(arena, str);
-                                                                                        },
-                                                                                        else => {},
-                                                                                    }
-                                                                                }
-                                                                            }
-                                                                        },
-                                                                    }
-                                                                },
-                                                                else => {},
-                                                            }
-                                                        }
-                                                    }
-                                                },
-                                            }
-                                        },
-                                        else => {}, // Other nested blocks
-                                    }
-                                }
-
-                                if (should_break) break;
-                            }
-                        },
-                    }
+                    const interrupt = try self.renderFor(arena, ctx, for_loop, output);
+                    if (interrupt != .none) return interrupt;
                 },
-                .break_node => {
-                    // Ignored at top level (only makes sense in loops)
-                },
-                .continue_node => {
-                    // Ignored at top level (only makes sense in loops)
-                },
+                .break_node => return .break_loop,
+                .continue_node => return .continue_loop,
                 .capture => |capture| {
-                    // Render body nodes into a temporary buffer
-                    var capture_output = std.ArrayList(u8).empty;
-                    for (capture.getBodyNodes()) |body_node| {
-                        switch (body_node) {
-                            .text => |text| try capture_output.appendSlice(arena, text),
-                            .variable => |variable| {
-                                var value = try ctx.evaluate(variable.expression);
-                                for (variable.filters) |filter| {
-                                    value = try self.applyFilter(arena, ctx, value, filter);
-                                }
-                                const str = try value.toOutput(arena);
-                                try capture_output.appendSlice(arena, str);
-                            },
-                            else => {},
-                        }
-                    }
-                    // Set the captured content as a variable
-                    try ctx.set(capture.getVariableName(), Value{ .string = try capture_output.toOwnedSlice(arena) });
+                    var captured = std.ArrayList(u8).empty;
+                    const interrupt = try self.renderNodes(arena, ctx, capture.getBodyNodes(), &captured);
+                    try ctx.setGlobal(capture.getVariableName(), Value{ .string = try captured.toOwnedSlice(arena) });
+                    if (interrupt != .none) return interrupt;
                 },
-                .raw => |raw| {
-                    // Output raw content without processing
-                    try output.appendSlice(arena, raw.getContent());
-                },
-                .comment => {
-                    // Comments produce no output
-                },
+                .raw => |raw| try output.appendSlice(arena, raw.getContent()),
+                .comment => {},
                 .increment => |inc| {
-                    // Get current value or start at 0
+                    // Output the current value (starting at 0), then increment.
                     const var_name = inc.getVariableName();
-                    const current = if (ctx.get(var_name)) |v|
-                        @as(i64, @intFromFloat(try v.toNumber()))
-                    else
-                        @as(i64, 0);
-                    // Output current value
-                    const str = try std.fmt.allocPrint(arena, "{d}", .{current});
-                    try output.appendSlice(arena, str);
-                    // Increment for next use
-                    try ctx.set(var_name, Value{ .integer = current + 1 });
+                    const current = try counterValue(ctx, var_name);
+                    try output.print(arena, "{d}", .{current});
+                    try ctx.setGlobal(var_name, Value{ .integer = current + 1 });
                 },
                 .decrement => |dec| {
-                    // Get current value or start at 0
+                    // Decrement (starting at 0), then output the new value.
                     const var_name = dec.getVariableName();
-                    const current = if (ctx.get(var_name)) |v|
-                        @as(i64, @intFromFloat(try v.toNumber()))
-                    else
-                        @as(i64, 0);
-                    // Decrement first
-                    const new_val = current - 1;
-                    try ctx.set(var_name, Value{ .integer = new_val });
-                    // Output new value
-                    const str = try std.fmt.allocPrint(arena, "{d}", .{new_val});
-                    try output.appendSlice(arena, str);
+                    const new_val = try counterValue(ctx, var_name) - 1;
+                    try ctx.setGlobal(var_name, Value{ .integer = new_val });
+                    try output.print(arena, "{d}", .{new_val});
                 },
                 .cycle => |cyc| {
-                    // Build cycle key (group name or default)
+                    const values = cyc.getValues();
+                    if (values.len == 0) continue;
+
+                    // Each group (or the default group) keeps its own position.
                     const cycle_key = if (cyc.getGroup()) |g|
                         try std.fmt.allocPrint(arena, "__cycle_{s}", .{g})
                     else
                         try arena.dupe(u8, "__cycle_default");
                     defer arena.free(cycle_key);
 
-                    // Get current index
-                    const values = cyc.getValues();
-                    if (values.len == 0) continue;
-
-                    const idx = if (ctx.get(cycle_key)) |v|
-                        @as(usize, @intFromFloat(try v.toNumber()))
-                    else
-                        @as(usize, 0);
-
-                    // Output current value
+                    const idx: usize = @intCast(@max(0, try counterValue(ctx, cycle_key)));
                     const value = try ctx.evaluate(values[idx % values.len]);
-                    const str = try value.toOutput(arena);
-                    try output.appendSlice(arena, str);
-
-                    // Increment for next use
-                    try ctx.set(cycle_key, Value{ .integer = @intCast((idx + 1) % values.len) });
+                    try output.appendSlice(arena, try value.toOutput(arena));
+                    try ctx.setGlobal(cycle_key, Value{ .integer = @intCast((idx + 1) % values.len) });
                 },
             }
         }
+        return .none;
+    }
 
-        // Copy output to caller's allocator
-        const result = try allocator.dupe(u8, output.items);
-        return result;
+    /// Render a `for` loop. A `break` or `continue` inside the body is consumed
+    /// here; one inside the `else` branch belongs to an enclosing loop.
+    fn renderFor(
+        self: *const Template,
+        arena: Allocator,
+        ctx: *Context,
+        for_loop: ForTag(Node),
+        output: *std.ArrayList(u8),
+    ) anyerror!Interrupt {
+        const iter_info = switch (try for_loop.execute(ctx, arena)) {
+            .empty => |maybe_else| {
+                if (maybe_else) |else_nodes| return try self.renderNodes(arena, ctx, else_nodes, output);
+                return .none;
+            },
+            .iterate => |info| info,
+        };
+        defer arena.free(iter_info.items);
+
+        // The enclosing loop's `forloop`, exposed as `forloop.parentloop`.
+        const parentloop: ?Value = if (ctx.get("forloop")) |p| try p.clone(arena) else null;
+
+        const length = iter_info.end_index - iter_info.start_index;
+        var i: usize = 0;
+        while (i < length) : (i += 1) {
+            const actual_idx = if (iter_info.reversed)
+                iter_info.end_index - 1 - i
+            else
+                iter_info.start_index + i;
+
+            try ctx.push();
+            defer ctx.pop();
+
+            try ctx.set(for_loop.getVariableName(), try iter_info.items[actual_idx].clone(arena));
+
+            const forloop_var = ForloopVar{
+                .index = i + 1,
+                .index0 = i,
+                .first = i == 0,
+                .last = i == length - 1,
+                .length = length,
+                .rindex = length - i,
+                .rindex0 = length - i - 1,
+            };
+            var forloop = try forloop_var.toValue(arena);
+            if (parentloop) |p| try forloop.object.put("parentloop", try p.clone(arena));
+            try ctx.set("forloop", forloop);
+
+            switch (try self.renderNodes(arena, ctx, for_loop.getBodyNodes(), output)) {
+                .none, .continue_loop => {},
+                .break_loop => break,
+            }
+        }
+        return .none;
+    }
+
+    /// The integer value of a counter variable (0 when unset).
+    fn counterValue(ctx: *const Context, name: []const u8) !i64 {
+        const v = ctx.get(name) orelse return 0;
+        return switch (v) {
+            .integer => |n| n,
+            else => @intFromFloat(try v.toNumber()),
+        };
     }
 
     /// Populate context from anytype vars
@@ -1874,4 +1571,38 @@ test "Template - forloop.first and forloop.last" {
 test "Template - replace with empty search does not hang" {
     try expectRender("xhxix", "{{ 'hi' | replace: '', 'x' }}");
     try expectRender("hi", "{{ 'hi' | remove: '' }}");
+}
+
+test "Template - nested blocks render at any depth" {
+    try expectRender("[nested!]", "[{% if true %}{% if true %}nested{% unless false %}!{% endunless %}{% endif %}{% endif %}]");
+    try expectRender("1two3", "{% for i in (1..3) %}{% case i %}{% when 2 %}two{% else %}{{ i }}{% endcase %}{% endfor %}");
+    try expectRender(
+        "abc",
+        "{% for i in (1..1) %}{% for j in (1..1) %}{% for k in (1..1) %}{% for l in (1..1) %}{% if true %}abc{% endif %}{% endfor %}{% endfor %}{% endfor %}{% endfor %}",
+    );
+    try expectRender("empty", "{% for i in (1..0) %}x{% else %}{% if true %}empty{% endif %}{% endfor %}");
+}
+
+test "Template - break and continue inside nested blocks" {
+    try expectRender("1a1b|2c2a|", "{% for i in (1..2) %}{% for j in (1..3) %}{{ i }}{% cycle 'a','b','c' %}{% if j == 2 %}{% break %}{% endif %}{% endfor %}|{% endfor %}");
+    try expectRender("13", "{% for i in (1..3) %}{% if i == 2 %}{% continue %}{% endif %}{{ i }}{% endfor %}");
+    try expectRender("1", "{% for i in (1..3) %}{% unless i == 1 %}{% if true %}{% break %}{% endif %}{% endunless %}{{ i }}{% endfor %}");
+    // Outside a loop, `break` stops rendering the rest of the template.
+    try expectRender("a", "a{% break %}b");
+}
+
+test "Template - assign and capture inside a loop outlive it" {
+    try expectRender("3c3", "{% for i in (1..3) %}{% assign last = i %}{% capture c %}c{{ i }}{% endcapture %}{% endfor %}{{ last }}{{ c }}");
+    try expectRender("012", "{% for i in (1..3) %}{% increment n %}{% endfor %}");
+}
+
+test "Template - forloop.parentloop" {
+    try expectRender("11 12 21 22 ", "{% for i in (1..2) %}{% for j in (1..2) %}{{ forloop.parentloop.index }}{{ forloop.index }} {% endfor %}{% endfor %}");
+}
+
+test "Template - negative and string array indexes" {
+    try expectRender(
+        "3||1|3|",
+        "{% assign a = '1,2,3' | split: ',' %}{{ a[-1] }}|{{ a[-10] }}|{{ a[0] }}|{{ a['size'] }}|{{ a['x'] }}",
+    );
 }
