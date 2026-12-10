@@ -300,7 +300,6 @@ pub const Template = struct {
         stop_tags: ?[]const []const u8,
     ) ParseError![]Node {
         var nodes = std.ArrayList(Node).empty;
-        var trim_next_text_left = false; // Whether to trim leading whitespace from next text
 
         while (index.* < tokens.len) {
             const token = tokens[index.*];
@@ -309,10 +308,12 @@ pub const Template = struct {
                 .text => {
                     var text = token.content;
 
-                    // Trim leading whitespace if previous token had trim_right
-                    if (trim_next_text_left) {
-                        text = std.mem.trimStart(u8, text, " \t\r\n");
-                        trim_next_text_left = false;
+                    // `-}}` / `-%}` on the token just before trims leading whitespace.
+                    if (index.* > 0) {
+                        const prev = tokens[index.* - 1];
+                        if ((prev.type == .variable_start or prev.type == .tag_start) and prev.trim_right) {
+                            text = std.mem.trimStart(u8, text, " \t\r\n");
+                        }
                     }
 
                     // Check if next token has trim_left - if so, trim trailing whitespace
@@ -334,10 +335,6 @@ pub const Template = struct {
                     variable.line = @intCast(token.line);
                     try nodes.append(arena, Node{ .variable = variable });
 
-                    // Set flag if this token has trim_right
-                    if (token.trim_right) {
-                        trim_next_text_left = true;
-                    }
                     index.* += 1;
                 },
                 .variable_end => {
@@ -361,11 +358,6 @@ pub const Template = struct {
                         setLine(&node, @intCast(token.line));
                         try nodes.append(arena, node);
                     }
-
-                    // Set flag if this token has trim_right
-                    if (token.trim_right) {
-                        trim_next_text_left = true;
-                    }
                 },
                 .tag_end => {
                     index.* += 1;
@@ -381,6 +373,8 @@ pub const Template = struct {
     fn parseVariable(_: *Template, arena: Allocator, content: []const u8) !Variable {
         // Trim whitespace
         const trimmed = std.mem.trim(u8, content, " \t\r\n");
+        // `{{}}` renders nothing.
+        if (trimmed.len == 0) return Variable{ .expression = .{ .literal = .nil }, .filters = &.{} };
 
         // Tokenize the expression
         const tokens = try Lexer.tokenize(trimmed, arena);
@@ -400,6 +394,11 @@ pub const Template = struct {
     fn getTagName(_: *Template, arena: Allocator, content: []const u8) ![]const u8 {
         _ = arena;
         const trimmed = std.mem.trim(u8, content, " \t\r\n");
+        // Like Ruby Liquid, the name is the leading word characters, so
+        // `{%cycle "a"%}` is a `cycle` tag.
+        var end: usize = 0;
+        while (end < trimmed.len and (std.ascii.isAlphanumeric(trimmed[end]) or trimmed[end] == '_')) end += 1;
+        if (end > 0) return trimmed[0..end];
         const space_pos = std.mem.indexOfAny(u8, trimmed, " \t\r\n");
         return if (space_pos) |pos| trimmed[0..pos] else trimmed;
     }
@@ -441,7 +440,9 @@ pub const Template = struct {
         } else if (std.mem.eql(u8, tag_name, "raw")) {
             return try self.parseRawBlock(arena, tokens, index);
         } else if (std.mem.eql(u8, tag_name, "comment")) {
-            return try self.parseCommentBlock(arena, tokens, index);
+            return try self.parseCommentBlock(tokens, index, "endcomment");
+        } else if (std.mem.eql(u8, tag_name, "doc")) {
+            return try self.parseCommentBlock(tokens, index, "enddoc");
         } else if (std.mem.eql(u8, tag_name, "increment")) {
             index.* += 1; // Consume the tag
             const var_name = std.mem.trim(u8, trimmed[9..], " \t\r\n"); // Skip "increment"
@@ -1025,9 +1026,7 @@ pub const Template = struct {
                     in_string = false;
                 }
             }
-            if (!in_string) {
-                is_group_sep = true;
-            }
+            is_group_sep = !in_string;
 
             if (is_group_sep) {
                 const group_part = std.mem.trim(u8, args_str[0..colon_pos], " \t\r\n");
@@ -1043,8 +1042,24 @@ pub const Template = struct {
 
         // Parse comma-separated values
         var values = std.ArrayList(Expression).empty;
-        var iter = std.mem.splitScalar(u8, values_str, ',');
-        while (iter.next()) |val_str| {
+        var parts = std.ArrayList([]const u8).empty;
+        {
+            // Split on commas outside string literals.
+            var start: usize = 0;
+            var quote: u8 = 0;
+            for (values_str, 0..) |c, i| {
+                if (quote != 0) {
+                    if (c == quote) quote = 0;
+                } else if (c == '\'' or c == '"') {
+                    quote = c;
+                } else if (c == ',') {
+                    try parts.append(arena, values_str[start..i]);
+                    start = i + 1;
+                }
+            }
+            try parts.append(arena, values_str[start..]);
+        }
+        for (parts.items) |val_str| {
             const trimmed_val = std.mem.trim(u8, val_str, " \t\r\n");
             if (trimmed_val.len == 0) continue;
 
@@ -1065,9 +1080,10 @@ pub const Template = struct {
         };
     }
 
-    /// Parse a comment block: {% comment %}...{% endcomment %}
-    fn parseCommentBlock(self: *Template, _: Allocator, tokens: []const Token, index: *usize) ParseError!?Node {
-        index.* += 1; // Consume "comment" tag
+    /// Parse a comment block, `{% comment %}...{% endcomment %}` or
+    /// `{% doc %}...{% enddoc %}` (the tokenizer has already skipped the body).
+    fn parseCommentBlock(self: *Template, tokens: []const Token, index: *usize, end_tag: []const u8) ParseError!?Node {
+        index.* += 1; // Consume the opening tag
 
         // Skip all content until endcomment
         while (index.* < tokens.len) {
@@ -1075,8 +1091,8 @@ pub const Template = struct {
 
             if (token.type == .tag_start) {
                 const tag_name = try self.getTagName(self.parse_arena.allocator(), token.content);
-                if (std.mem.eql(u8, tag_name, "endcomment")) {
-                    index.* += 1; // Consume endcomment
+                if (std.mem.eql(u8, tag_name, end_tag)) {
+                    index.* += 1; // Consume the end tag
                     break;
                 }
             }
@@ -1364,6 +1380,12 @@ pub const Template = struct {
         switch (node) {
             .text => |text| try output.appendSlice(arena, text),
             .variable => |variable| {
+                // A range on its own renders like Ruby's Range#to_s ("1..5").
+                if (variable.expression == .range and variable.filters.len == 0) {
+                    const bounds = try ctx.rangeBounds(variable.expression.range);
+                    try output.print(arena, "{d}..{d}", .{ bounds[0], bounds[1] });
+                    return .none;
+                }
                 var value = try ctx.evaluate(variable.expression);
                 for (variable.filters) |filter| {
                     value = try self.applyFilter(arena, ctx, value, filter);
@@ -1386,26 +1408,25 @@ pub const Template = struct {
                 }
             },
             .case_block => |case_block| {
-                // Every matching `when` renders; `else` only if none matched before it.
+                // Each `when` value that matches renders the body (so `when 'a', 'a'`
+                // renders it twice, as in Ruby Liquid); `else` renders only if
+                // nothing matched before it.
                 const case_value = try ctx.evaluate(case_block.expression);
                 var matched = false;
                 for (case_block.branches) |branch| {
-                    const selected: ?[]const Node = switch (branch) {
-                        .when => |w| blk: {
-                            for (w.values) |value_expr| {
-                                const when_value = try ctx.evaluate(value_expr);
-                                if (Context.liquidEquals(case_block.expression, case_value, value_expr, when_value)) {
-                                    matched = true;
-                                    break :blk w.nodes;
-                                }
+                    switch (branch) {
+                        .when => |w| for (w.values) |value_expr| {
+                            const when_value = try ctx.evaluate(value_expr);
+                            if (Context.liquidEquals(case_block.expression, case_value, value_expr, when_value)) {
+                                matched = true;
+                                const interrupt = try self.renderNodes(arena, ctx, w.nodes, output);
+                                if (interrupt != .none) return interrupt;
                             }
-                            break :blk null;
                         },
-                        .@"else" => |else_nodes| if (matched) null else else_nodes,
-                    };
-                    if (selected) |branch_nodes| {
-                        const interrupt = try self.renderNodes(arena, ctx, branch_nodes, output);
-                        if (interrupt != .none) return interrupt;
+                        .@"else" => |else_nodes| if (!matched) {
+                            const interrupt = try self.renderNodes(arena, ctx, else_nodes, output);
+                            if (interrupt != .none) return interrupt;
+                        },
                     }
                 }
             },
@@ -2100,7 +2121,7 @@ test "Template - forloop.parentloop" {
 
 test "Template - negative and string array indexes" {
     try expectRender(
-        "3||1|3|",
+        "3||1||",
         "{% assign a = '1,2,3' | split: ',' %}{{ a[-1] }}|{{ a[-10] }}|{{ a[0] }}|{{ a['size'] }}|{{ a['x'] }}",
     );
 }
@@ -2232,6 +2253,50 @@ test "self" {
     // An assigned `self` takes precedence.
     try expectRender("mine", "{% assign self = 'mine' %}{{ self }}");
     try expectRender("eq", "{% assign s = self %}{% if s == self %}eq{% endif %}");
+}
+
+test "whitespace control reaches into block bodies" {
+    try expectRender("one", "{%- case 1 -%}\n  {%- when 2, 1 -%}\n    one\n  {%- else -%}\n    two\n{%- endcase -%}");
+    try expectRender("<p> yes </p>", "<p> {%- if true %} yes {% endif -%} </p>");
+    try expectRender("ab c", "{{ 'a' -}}{{ 'b' }} c");
+    try expectRender("foobar||", "foo {{-}} bar|{{}}|");
+}
+
+test "raw, comment and doc bodies" {
+    try expectRender(" Foobar {{ invalid 1", "{% raw %} Foobar {{ invalid {% endraw %}{{ 1 }}");
+    try expectRender(" test {% raw %} {% endraw %}", "{% raw %} test {% raw %} {% {% endraw %}endraw %}");
+    try expectRender("{Hello}", "{% raw %}{{% endraw %}Hello{% raw %}}{% endraw %}");
+    try expectRender("> inner  <", "> {%- raw -%} inner {%- endraw %} <");
+    try expectRender("", "{% comment %} 1 {% comment %} 2 {% endcomment %} 3 {% endcomment %}");
+    try expectRender("x", "{% comment %}{% raw %}{% endcomment %}{% endraw %}{% endcomment %}x");
+    try expectRender("Hello!", "      {%- comment -%}123{%- endcomment -%}     Hello!");
+    try expectRender("Hello!", "{%- doc -%}{{ x | }}{%- enddoc -%}  Hello!");
+}
+
+test "ranges, contains, case and cycle quirks" {
+    try expectRender("1..5|-2..2|3..4|1,2,3", "{{ (1..5) }}|{{ (-2..2) }}|{{ ( 3 .. 4 ) }}|{{ (1..3) | join: ',' }}");
+    try expectRender("2..6|12", "{% assign e = '6b' %}{{ (2..e) }}|{% for i in (1..2.7) %}{{ i }}{% endfor %}");
+    try expectRenderError(error.InvalidInteger, "{% assign f = 2.5 %}{{ (1..f) }}");
+    try expectRender("no|no|yes|yes", "{% assign a = '1,2' | split: ',' %}{% if a contains 2 %}yes{% else %}no{% endif %}|{% if a contains nil %}yes{% else %}no{% endif %}|{% if a contains '2' %}yes{% else %}no{% endif %}|{% if 'abc' contains 'b' %}yes{% else %}no{% endif %}");
+    try expectRender("MM", "{% case 'a' %}{% when 'a', 'a' %}M{% endcase %}");
+    try expectRender("", "{% if blank == empty %}NOPE{% endif %}{% if blank == blank %}NOPE{% endif %}");
+    try expectRender("8|8", "{% assign i = 42 %}{{ i.size }}|{{ i | size }}");
+    try expectRender("a b|x,yz", "{%cycle 'a', 'b' %} {%cycle 'a', 'b'%}|{% cycle 'g': 'x,y', 'z' %}{% cycle 'g': 'x,y', 'z' %}");
+}
+
+test "render sees the input data" {
+    const MapFileSystem = @import("file_system.zig").MapFileSystem;
+    var partials = MapFileSystem.init(testing.allocator);
+    defer partials.deinit();
+    try partials.put("shop", "[{{ shop }}|{{ local }}|{{ arg }}]");
+
+    var tmpl = Template.init(testing.allocator);
+    defer tmpl.deinit();
+    tmpl.file_system = partials.fileSystem();
+    try tmpl.parse("{% assign local = 'x' %}{% render 'shop', arg: 1 %}{% render 'shop', shop: 'mine' %}");
+    const output = try tmpl.render(testing.allocator, .{ .shop = "My Shop" });
+    defer testing.allocator.free(output);
+    try testing.expectEqualStrings("[My Shop||1][mine||]", output);
 }
 
 test "self passed to render keeps its context" {

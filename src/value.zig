@@ -171,9 +171,11 @@ pub const Value = union(enum) {
         };
     }
 
-    /// Get size of value: characters in a string, items in an array or hash, 0 otherwise.
+    /// Get size of value: characters in a string, items in an array or hash,
+    /// 8 for an integer (Ruby's Integer#size), 0 otherwise.
     pub fn size(self: Value) usize {
         return switch (self) {
+            .integer => 8,
             .string => |s| utf8Length(s),
             .array => |arr| arr.len,
             .object => |obj| obj.count(),

@@ -154,6 +154,12 @@ LiquidSpec.render do |ctx, assigns, render_options|
     # Errors are rendered into the output unless the spec expects them raised.
     args << "--inline-errors" unless render_options[:strict_errors]
     stdout, stderr, status = Open3.capture3(*args)
+    # Output is UTF-8 whatever the locale says (it may be read as ASCII);
+    # invalid UTF-8 (e.g. from base64_decode) stays binary, as in Ruby.
+    [stdout, stderr].each do |s|
+      s.force_encoding(Encoding::UTF_8)
+      s.force_encoding(Encoding::BINARY) unless s.valid_encoding?
+    end
 
     if DEBUG
       File.open("/tmp/zliquid_debug.log", "a") do |f|

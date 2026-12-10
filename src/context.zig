@@ -12,6 +12,10 @@ const Condition = @import("ast.zig").Condition;
 /// Variable lookup follows Ruby Liquid: block scopes (loop variables) first,
 /// then assigned variables, then `increment`/`decrement` counters, then the
 /// input data (the outermost scope, filled with `set` before rendering).
+/// Errors evaluating an expression: out of memory, or a range bound that
+/// isn't an integer.
+pub const EvalError = error{ OutOfMemory, InvalidInteger };
+
 pub const Context = struct {
     allocator: Allocator,
     scopes: std.ArrayList(std.StringHashMap(Value)),
@@ -35,6 +39,10 @@ pub const Context = struct {
     /// Render errors are written into the output ("Liquid error (line 1): ...")
     /// and rendering continues, instead of the render failing.
     inline_errors: bool = false,
+    /// The input data of the context this one was isolated from: `render`
+    /// partials see it (after their own variables), like Ruby Liquid's
+    /// environments.
+    globals: ?*const std.StringHashMap(Value) = null,
     /// The partial being rendered, for error messages (null for the main template).
     template_name: ?[]const u8 = null,
     /// A message with details about the last error (e.g. which partial was
@@ -96,6 +104,7 @@ pub const Context = struct {
         inner.partials = self.partials;
         inner.include_disabled = true;
         inner.inline_errors = self.inline_errors;
+        inner.globals = self.globals orelse &self.scopes.items[0];
         return inner;
     }
 
@@ -190,7 +199,9 @@ pub const Context = struct {
         }
         if (self.assigns.get(key)) |value| return value;
         if (self.counters.get(key)) |n| return Value{ .integer = n };
-        return self.scopes.items[0].get(key);
+        if (self.scopes.items[0].get(key)) |value| return value;
+        if (self.globals) |globals| return globals.get(key);
+        return null;
     }
 
     /// A `self` value viewing this context. It must not outlive the context.
@@ -204,7 +215,7 @@ pub const Context = struct {
     }
 
     /// Evaluate an expression to a value
-    pub fn evaluate(self: *const Context, expr: Expression) !Value {
+    pub fn evaluate(self: *const Context, expr: Expression) EvalError!Value {
         switch (expr) {
             .literal => |v| {
                 // Clone the literal value
@@ -214,16 +225,9 @@ pub const Context = struct {
                 return try self.evaluateVariable(var_path);
             },
             .range => |r| {
-                // Evaluate range to an array of numbers
-                const start_val = try self.evaluate(r.start.*);
-                const end_val = try self.evaluate(r.end.*);
-
-                const start_num = try start_val.toNumber();
-                const end_num = try end_val.toNumber();
-
-                const start_int = @as(i64, @intFromFloat(start_num));
-                const end_int = @as(i64, @intFromFloat(end_num));
-
+                const bounds = try self.rangeBounds(r);
+                const start_int = bounds[0];
+                const end_int = bounds[1];
                 const len = if (end_int >= start_int)
                     @as(usize, @intCast(end_int - start_int + 1))
                 else
@@ -240,6 +244,33 @@ pub const Context = struct {
                 return Value{ .array = values };
             },
         }
+    }
+
+    /// The integer bounds of `(a..b)`, like Ruby's `RangeLookup`: strings use
+    /// `to_i` ("6b" is 6), nil is 0, and a float literal is truncated, but
+    /// other values (a float variable, a bool) are "invalid integer".
+    pub fn rangeBounds(self: *const Context, r: @import("ast.zig").Range) EvalError![2]i64 {
+        return .{ try self.rangeBound(r.start.*), try self.rangeBound(r.end.*) };
+    }
+
+    fn rangeBound(self: *const Context, expr: Expression) EvalError!i64 {
+        const v = try self.evaluate(expr);
+        return switch (v) {
+            .integer => |n| n,
+            .nil => 0,
+            .string => switch (v.toNumeric()) {
+                .integer => |n| n,
+                .float => |f| floatToInt(f),
+                else => 0,
+            },
+            .float => |f| if (expr == .literal) floatToInt(f) else error.InvalidInteger,
+            else => error.InvalidInteger,
+        };
+    }
+
+    fn floatToInt(f: f64) i64 {
+        if (std.math.isNan(f)) return 0;
+        return std.math.lossyCast(i64, f);
     }
 
     /// Evaluate a variable path with lookups
@@ -265,7 +296,7 @@ pub const Context = struct {
     }
 
     /// Apply a single lookup (property or index) to a value
-    fn applyLookup(self: *const Context, value: Value, lookup: Lookup) Allocator.Error!Value {
+    fn applyLookup(self: *const Context, value: Value, lookup: Lookup) EvalError!Value {
         switch (lookup) {
             .property => |prop_name| {
                 // Property access: value.property
@@ -331,6 +362,8 @@ pub const Context = struct {
                     },
                     // `self.x` is the variable `x` (even `size`, `first`, `last`).
                     .self_drop => |drop| return try drop.get(prop_name).clone(self.allocator),
+                    // Ruby's Integer#size: bytes in the machine representation.
+                    .integer => return if (std.mem.eql(u8, prop_name, "size")) Value{ .integer = 8 } else .nil,
                     else => return Value{ .nil = {} },
                 }
             },
@@ -338,8 +371,15 @@ pub const Context = struct {
                 // Index access: value[index]
                 const idx_value = try self.evaluate(idx_expr.*);
 
-                // `x["name"]` is the same lookup as `x.name` (including size/first/last).
-                if (idx_value == .string) return self.applyLookup(value, .{ .property = idx_value.string });
+                // `x["name"]` only finds a hash key (`x["size"]` is not `x.size`),
+                // except on `self`, which looks up the variable.
+                if (idx_value == .string) {
+                    switch (value) {
+                        .object => |obj| return if (obj.get(idx_value.string)) |v| try v.clone(self.allocator) else .nil,
+                        .self_drop => return self.applyLookup(value, .{ .property = idx_value.string }),
+                        else => return .nil,
+                    }
+                }
 
                 switch (value) {
                     .array => |arr| {
@@ -367,10 +407,35 @@ pub const Context = struct {
         }
     }
 
+    /// Liquid's `contains`, like Ruby's `include?`: substring for strings,
+    /// an equal item for arrays, a key for hashes; false for nil or other values.
+    fn containsValue(self: *const Context, left: Value, right: Value) !bool {
+        if (right == .nil or (right == .bool and !right.bool)) return false;
+        switch (left) {
+            .string => |s| {
+                const needle = try right.toString(self.allocator);
+                defer self.allocator.free(needle);
+                return std.mem.indexOf(u8, s, needle) != null;
+            },
+            .array => |arr| {
+                for (arr) |item| {
+                    if (item.equals(right)) return true;
+                }
+                return false;
+            },
+            .object => |obj| return right == .string and obj.contains(right.string),
+            else => return false,
+        }
+    }
+
     /// Liquid's `==`: comparing with the `empty` or `blank` keyword tests the
     /// other side for emptiness or blankness; otherwise values are compared.
     pub fn liquidEquals(left_expr: Expression, left: Value, right_expr: Expression, right: Value) bool {
-        if (keywordLiteral(left_expr)) |kw| return testKeyword(kw, right);
+        if (keywordLiteral(left_expr)) |kw| {
+            // `blank == empty`: neither keyword is blank or empty itself.
+            if (keywordLiteral(right_expr) != null) return false;
+            return testKeyword(kw, right);
+        }
         if (keywordLiteral(right_expr)) |kw| return testKeyword(kw, left);
         return left.equals(right);
     }
@@ -472,12 +537,7 @@ pub const Context = struct {
             } else if (orderingOperator(condition.operator.?)) |op| {
                 break :blk try self.compareValues(left_value, right_value, op);
             } else if (std.mem.eql(u8, condition.operator.?, "contains")) {
-                // String contains check
-                const left_str = try left_value.toString(self.allocator);
-                defer self.allocator.free(left_str);
-                const right_str = try right_value.toString(self.allocator);
-                defer self.allocator.free(right_str);
-                break :blk std.mem.indexOf(u8, left_str, right_str) != null;
+                break :blk try self.containsValue(left_value, right_value);
             } else {
                 // Unknown operator
                 break :blk false;
