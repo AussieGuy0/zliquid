@@ -27,6 +27,14 @@ pub const Context = struct {
     /// The current time (Unix seconds) for `'now'` / `'today'` in date filters.
     /// When null, those dates are left as they are.
     now: ?i64 = null,
+    /// Partial templates loaded during this render (owned by the template
+    /// renderer; shared with `render` sub-contexts).
+    partials: ?*anyopaque = null,
+    /// Set inside `{% render %}`, where `{% include %}` is not allowed.
+    include_disabled: bool = false,
+    /// A message with details about the error a render returned (e.g. which
+    /// partial was missing), allocated with `allocator`.
+    error_detail: ?[]const u8 = null,
 
     pub fn init(allocator: Allocator) !Context {
         var scopes = std.ArrayList(std.StringHashMap(Value)).empty;
@@ -66,6 +74,24 @@ pub const Context = struct {
         self.deinitKeys(&self.counters);
         self.deinitKeys(&self.registers);
         if (self.ifchanged) |last| self.allocator.free(last);
+        if (self.error_detail) |detail| self.allocator.free(detail);
+    }
+
+    /// A context for `{% render %}`: no variables, counters or render state
+    /// (cycle and `for` positions, `ifchanged`), and `include` disabled.
+    pub fn isolated(self: *const Context) !Context {
+        var inner = try Context.init(self.allocator);
+        inner.now = self.now;
+        inner.partials = self.partials;
+        inner.include_disabled = true;
+        return inner;
+    }
+
+    /// Record a detailed message for the error about to be returned.
+    pub fn setErrorDetail(self: *Context, comptime fmt: []const u8, args: anytype) !void {
+        const detail = try std.fmt.allocPrint(self.allocator, fmt, args);
+        if (self.error_detail) |old| self.allocator.free(old);
+        self.error_detail = detail;
     }
 
     /// Push a new scope onto the stack
@@ -116,6 +142,16 @@ pub const Context = struct {
             };
         }
         entry.value_ptr.* = value;
+    }
+
+    /// Get a variable from the block scopes only (not assigns or input data).
+    pub fn getLocal(self: *const Context, key: []const u8) ?Value {
+        var i = self.scopes.items.len;
+        while (i > 1) {
+            i -= 1;
+            if (self.scopes.items[i].get(key)) |value| return value;
+        }
+        return null;
     }
 
     /// Get a variable (see the lookup order on `Context`).

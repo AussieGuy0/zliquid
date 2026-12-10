@@ -7,6 +7,9 @@ const std = @import("std");
 pub const Template = @import("template.zig").Template;
 pub const CustomFilterFn = @import("template.zig").CustomFilterFn;
 pub const errorMessage = @import("template.zig").errorMessage;
+pub const FileSystem = @import("file_system.zig").FileSystem;
+pub const MapFileSystem = @import("file_system.zig").MapFileSystem;
+pub const DirFileSystem = @import("file_system.zig").DirFileSystem;
 pub const Value = @import("value.zig").Value;
 pub const Context = @import("context.zig").Context;
 pub const Expression = @import("ast.zig").Expression;
@@ -33,4 +36,5 @@ test {
     _ = @import("filters/common.zig");
     _ = @import("tags/tablerow.zig");
     _ = @import("tags/for.zig");
+    _ = @import("file_system.zig");
 }

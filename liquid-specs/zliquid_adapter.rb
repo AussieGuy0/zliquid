@@ -102,6 +102,19 @@ LiquidSpec.render do |ctx, assigns, render_options|
   context_file.write(JSON.generate(safe_assigns))
   context_file.close
 
+  # Partials for include/render: liquid-spec's in-memory file system, passed
+  # as a JSON object of name -> source.
+  partials_file = nil
+  file_system = render_options.dig(:registers, :file_system)
+  if file_system.respond_to?(:to_h)
+    partials = file_system.to_h.dup
+    error_message = file_system.instance_variable_get(:@error_message)
+    partials["_error-message"] = error_message if error_message
+    partials_file = Tempfile.new(["liquid_partials", ".json"])
+    partials_file.write(JSON.generate(partials))
+    partials_file.close
+  end
+
   if DEBUG
     File.open("/tmp/zliquid_debug.log", "a") do |f|
       f.puts "=== Render ==="
@@ -115,14 +128,16 @@ LiquidSpec.render do |ctx, assigns, render_options|
 
   begin
     # Call zliquid render
-    stdout, stderr, status = Open3.capture3(
+    args = [
       ctx[:zliquid_bin],
       "render",
       "--template", template_file.path,
       "--context", context_file.path,
       # liquid-spec freezes Time.now; pass it so 'now' and 'today' match.
-      "--now", Time.now.to_i.to_s
-    )
+      "--now", Time.now.to_i.to_s,
+    ]
+    args += ["--partials-json", partials_file.path] if partials_file
+    stdout, stderr, status = Open3.capture3(*args)
 
     if DEBUG
       File.open("/tmp/zliquid_debug.log", "a") do |f|
@@ -146,5 +161,6 @@ LiquidSpec.render do |ctx, assigns, render_options|
   ensure
     template_file.unlink
     context_file.unlink
+    partials_file&.unlink
   end
 end

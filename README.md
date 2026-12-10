@@ -129,3 +129,34 @@ pub fn main() !void {
     // Output: "Alice"
 }
 ```
+
+## Partials (`include` and `render`)
+
+`{% include %}` and `{% render %}` load partial templates through the
+template's `file_system`. Without one, those tags fail with
+`error.IncludesNotAllowed`.
+
+```zig
+// Partials held in memory: names match case-insensitively, and `.liquid`
+// is optional ("Card" finds "card.liquid").
+var partials = liquid.MapFileSystem.init(allocator);
+defer partials.deinit();
+try partials.put("card", "<b>{{ card }}</b>");
+
+var tmpl = liquid.Template.init(allocator);
+defer tmpl.deinit();
+tmpl.file_system = partials.fileSystem();
+
+try tmpl.parse("{% render 'card' for products %}");
+```
+
+`liquid.DirFileSystem{ .io = io, .root = "snippets" }` reads
+`snippets/<name>.liquid` instead. For your own source, fill in a
+`liquid.FileSystem` with a `readFn` that returns `error.TemplateNotFound`
+for missing partials.
+
+As in Ruby Liquid, `include` renders the partial with the caller's variables,
+counters and `break`/`continue`, while `render` sees only what is passed to it.
+
+From the command line, use `--partials <dir>` or `--partials-json <file>`
+(a JSON object of name to source).

@@ -33,6 +33,8 @@ const Cycle = @import("tags/cycle.zig").Cycle;
 const TableRow = @import("tags/tablerow.zig").TableRow;
 const TablerowloopVar = @import("tags/tablerow.zig").TablerowloopVar;
 const tablerowAttributeInteger = @import("tags/tablerow.zig").attributeInteger;
+const Partial = @import("tags/partial.zig").Partial;
+pub const FileSystem = @import("file_system.zig").FileSystem;
 const LexerError = @import("lexer.zig").LexerError;
 const ParserError = @import("parser.zig").ParserError;
 
@@ -66,6 +68,8 @@ pub const Node = union(enum) {
     block: []Node,
     /// `{% ifchanged %}...{% endifchanged %}`
     ifchanged: []Node,
+    /// `{% include %}` or `{% render %}`
+    partial: Partial,
 
     pub fn deinit(self: Node, allocator: Allocator) void {
         switch (self) {
@@ -85,6 +89,7 @@ pub const Node = union(enum) {
             .decrement => |dec| dec.deinit(allocator),
             .cycle => |cyc| cyc.deinit(allocator),
             .tablerow => |t| t.deinit(allocator),
+            .partial => |p| p.deinit(allocator),
             .block, .ifchanged => |nodes| {
                 for (nodes) |n| n.deinit(allocator);
                 allocator.free(nodes);
@@ -213,6 +218,11 @@ pub const CustomFilterFn = *const fn (
 /// e.g. "divided by 0" (Liquid prefixes it with "Liquid error: ").
 pub fn errorMessage(err: anyerror) []const u8 {
     return switch (err) {
+        error.TemplateNotFound => "Could not find asset",
+        error.IncludesNotAllowed => "This liquid context does not allow includes.",
+        error.IncludeNotAllowed => "include usage is not allowed in this context",
+        error.IllegalTemplateName => "Argument error in tag 'include' - Illegal template name",
+        error.NestingTooDeep => "Nesting too deep",
         error.ZeroDivision => "divided by 0",
         error.FloatDomain => "float domain error",
         error.InvalidInteger => "invalid integer",
@@ -232,6 +242,9 @@ pub const Template = struct {
     nodes: []Node,
     parse_arena: std.heap.ArenaAllocator,
     custom_filters: std.StringHashMapUnmanaged(CustomFilterFn),
+    /// Where `{% include %}` and `{% render %}` load partials from. Without
+    /// one, those tags fail with error.IncludesNotAllowed.
+    file_system: ?FileSystem = null,
 
     pub fn init(allocator: Allocator) Template {
         return .{
@@ -440,6 +453,10 @@ pub const Template = struct {
             return try self.parseLiquidTag(arena, trimmed[6..]);
         } else if (std.mem.eql(u8, tag_name, "tablerow")) {
             return try self.parseTablerow(arena, tokens, index);
+        } else if (std.mem.eql(u8, tag_name, "include") or std.mem.eql(u8, tag_name, "render")) {
+            index.* += 1;
+            const kind: Partial.Kind = if (tag_name[0] == 'i') .include else .render;
+            return Node{ .partial = try parsePartialTag(arena, kind, trimmed[tag_name.len..]) };
         } else if (std.mem.eql(u8, tag_name, "ifchanged")) {
             index.* += 1;
             const stop_tags = [_][]const u8{"endifchanged"};
@@ -678,6 +695,43 @@ pub const Template = struct {
             };
         }
         return Node{ .case_block = case_block };
+    }
+
+    /// Parse the markup of an `include` or `render` tag.
+    fn parsePartialTag(arena: Allocator, kind: Partial.Kind, markup: []const u8) ParseError!Partial {
+        const lexed = try Lexer.tokenize(std.mem.trim(u8, markup, " \t\r\n"), arena);
+        var parser = Parser.init(arena, lexed);
+        var partial = Partial{ .kind = kind, .name = try parser.parseExpression() };
+        // `render` takes only a quoted template name.
+        if (kind == .render and !(partial.name == .literal and partial.name.literal == .string)) {
+            return TemplateError.ParseError;
+        }
+
+        if (parser.look(.identifier)) {
+            const word = lexed[parser.pos].value;
+            if (std.mem.eql(u8, word, "with") or std.mem.eql(u8, word, "for")) {
+                parser.pos += 1;
+                partial.is_for = word[0] == 'f';
+                partial.variable = try parser.parseExpression();
+            }
+        }
+        if (parser.look(.identifier) and std.mem.eql(u8, lexed[parser.pos].value, "as") and parser.lookAhead(.identifier, 1)) {
+            partial.alias = try arena.dupe(u8, lexed[parser.pos + 1].value);
+            parser.pos += 2;
+        }
+
+        var attributes = std.ArrayList(Partial.Attribute).empty;
+        while (parser.pos < lexed.len and lexed[parser.pos].type != .end_of_string) {
+            if (parser.look(.identifier) and parser.lookAhead(.colon, 1)) {
+                const name = try arena.dupe(u8, lexed[parser.pos].value);
+                parser.pos += 2;
+                try attributes.append(arena, .{ .name = name, .value = try parser.parseExpression() });
+                continue;
+            }
+            parser.pos += 1; // Commas and anything else are skipped.
+        }
+        partial.attributes = try attributes.toOwnedSlice(arena);
+        return partial;
     }
 
     /// Parse the values of a `when`, separated by `,` or `or`.
@@ -1031,11 +1085,178 @@ pub const Template = struct {
         var output = std.ArrayList(u8).empty;
         defer output.deinit(arena);
 
+        // Partials loaded by include/render are parsed once per render.
+        var cache = PartialCache{ .allocator = self.allocator, .file_system = self.file_system };
+        const owns_cache = ctx.partials == null;
+        if (owns_cache) ctx.partials = &cache;
+        defer if (owns_cache) {
+            ctx.partials = null;
+            cache.deinit();
+        };
+
         // A `break`/`continue` outside any loop stops rendering, as in Ruby Liquid.
         _ = try self.renderNodes(arena, ctx, self.nodes, &output);
 
         // Copy output to caller's allocator
         return try allocator.dupe(u8, output.items);
+    }
+
+    /// Partials parsed during one render, by name.
+    const PartialCache = struct {
+        allocator: Allocator,
+        file_system: ?FileSystem,
+        entries: std.StringHashMapUnmanaged(Entry) = .empty,
+        /// How many partials are being rendered inside each other.
+        depth: usize = 0,
+
+        const Entry = struct { template: *Template, source: []const u8 };
+        /// Ruby Liquid's limit on nested blocks and partials.
+        const max_depth = 100;
+
+        fn deinit(self: *PartialCache) void {
+            var it = self.entries.iterator();
+            while (it.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
+                entry.value_ptr.template.deinit();
+                self.allocator.destroy(entry.value_ptr.template);
+                self.allocator.free(entry.value_ptr.source);
+            }
+            self.entries.deinit(self.allocator);
+        }
+
+        /// The parsed nodes of the named partial, loading it on first use.
+        fn load(self: *PartialCache, ctx: *Context, name: []const u8) ![]const Node {
+            if (self.entries.get(name)) |entry| return entry.template.nodes;
+
+            const fs = self.file_system orelse return error.IncludesNotAllowed;
+            const source = fs.read(self.allocator, name) catch |err| {
+                if (err == error.TemplateNotFound) {
+                    if (fs.not_found_message) |message| {
+                        try ctx.setErrorDetail("{s}", .{message});
+                    } else {
+                        try ctx.setErrorDetail("Could not find asset {s}", .{name});
+                    }
+                }
+                return err;
+            };
+            errdefer self.allocator.free(source);
+
+            const template = try self.allocator.create(Template);
+            errdefer self.allocator.destroy(template);
+            template.* = Template.init(self.allocator);
+            errdefer template.deinit();
+            try template.parse(source);
+
+            const key = try self.allocator.dupe(u8, name);
+            errdefer self.allocator.free(key);
+            try self.entries.put(self.allocator, key, .{ .template = template, .source = source });
+            return template.nodes;
+        }
+    };
+
+    /// Render `{% include %}` or `{% render %}`.
+    ///
+    /// `include` renders the partial in this context, in a new scope: it sees
+    /// all variables, shares counters, and its `break`/`continue` reach the
+    /// caller's loop. `render` uses an isolated context that sees only what
+    /// is passed to it.
+    fn renderPartial(
+        self: *const Template,
+        arena: Allocator,
+        ctx: *Context,
+        partial: Partial,
+        output: *std.ArrayList(u8),
+    ) anyerror!Interrupt {
+        const cache: *PartialCache = @ptrCast(@alignCast(ctx.partials.?));
+        if (partial.kind == .include and ctx.include_disabled) return error.IncludeNotAllowed;
+
+        const name_value = try ctx.evaluate(partial.name);
+        if (name_value != .string) return error.IllegalTemplateName;
+        const name = name_value.string;
+
+        if (cache.depth >= PartialCache.max_depth) return error.NestingTooDeep;
+        const nodes = try cache.load(ctx, name);
+        cache.depth += 1;
+        defer cache.depth -= 1;
+
+        // The partial's value is bound to its base name, or the alias.
+        const var_name = partial.alias orelse name[if (std.mem.lastIndexOfScalar(u8, name, '/')) |i| i + 1 else 0..];
+
+        switch (partial.kind) {
+            .include => {
+                // Without `with`/`for`, a variable named like the partial is bound.
+                const variable: Value = if (partial.variable) |e|
+                    try ctx.evaluate(e)
+                else if (ctx.get(name)) |v| try v.clone(arena) else .nil;
+
+                try ctx.push();
+                defer ctx.pop();
+                for (partial.attributes) |attr| try ctx.set(attr.name, try ctx.evaluate(attr.value));
+
+                // An array (with either `with` or `for`) renders once per item.
+                if (variable == .array) {
+                    for (variable.array) |item| {
+                        try ctx.set(var_name, try item.clone(arena));
+                        const interrupt = try self.renderNodes(arena, ctx, nodes, output);
+                        if (interrupt != .none) return interrupt;
+                    }
+                    return .none;
+                }
+                try ctx.set(var_name, variable);
+                return try self.renderNodes(arena, ctx, nodes, output);
+            },
+            .render => {
+                const variable: Value = if (partial.variable) |e| try ctx.evaluate(e) else .nil;
+                if (partial.is_for and (variable == .array or variable == .object)) {
+                    // `render for` provides a `forloop`, without a parentloop.
+                    const items = try for_tag.collectionItems(arena, variable);
+                    for (items, 0..) |item, i| {
+                        const forloop_var = ForloopVar{
+                            .index = i + 1,
+                            .index0 = i,
+                            .first = i == 0,
+                            .last = i == items.len - 1,
+                            .length = items.len,
+                            .rindex = items.len - i,
+                            .rindex0 = items.len - i - 1,
+                        };
+                        var forloop = try forloop_var.toValue(arena);
+                        try forloop.object.put("name", .{ .string = name });
+                        try self.renderIsolated(arena, ctx, partial, nodes, var_name, item, forloop, output);
+                    }
+                } else {
+                    try self.renderIsolated(arena, ctx, partial, nodes, var_name, variable, null, output);
+                }
+                return .none;
+            },
+        }
+    }
+
+    /// Render a partial for `{% render %}` in an isolated context. Attributes
+    /// are evaluated in the caller's context; `break`/`continue` stay inside.
+    fn renderIsolated(
+        self: *const Template,
+        arena: Allocator,
+        ctx: *Context,
+        partial: Partial,
+        nodes: []const Node,
+        var_name: []const u8,
+        variable: Value,
+        forloop: ?Value,
+        output: *std.ArrayList(u8),
+    ) anyerror!void {
+        var inner = try ctx.isolated();
+        defer inner.deinit();
+        errdefer if (inner.error_detail) |detail| {
+            if (ctx.error_detail) |old| ctx.allocator.free(old);
+            ctx.error_detail = detail;
+            inner.error_detail = null;
+        };
+
+        if (forloop) |f| try inner.set("forloop", f);
+        for (partial.attributes) |attr| try inner.set(attr.name, try ctx.evaluate(attr.value));
+        if (variable != .nil) try inner.set(var_name, try variable.clone(arena));
+        _ = try self.renderNodes(arena, &inner, nodes, output);
     }
 
     /// Set by `{% break %}`/`{% continue %}`; unwinds rendering to the nearest loop.
@@ -1104,6 +1325,10 @@ pub const Template = struct {
                     if (interrupt != .none) return interrupt;
                 },
                 .tablerow => |tablerow| try self.renderTablerow(arena, ctx, tablerow, output),
+                .partial => |partial| {
+                    const interrupt = try self.renderPartial(arena, ctx, partial, output);
+                    if (interrupt != .none) return interrupt;
+                },
                 .block => |block_nodes| {
                     const interrupt = try self.renderNodes(arena, ctx, block_nodes, output);
                     if (interrupt != .none) return interrupt;
@@ -1199,7 +1424,7 @@ pub const Template = struct {
         }
 
         // The enclosing loop's `forloop`, exposed as `forloop.parentloop`.
-        const parentloop: ?Value = if (ctx.get("forloop")) |p| try p.clone(arena) else null;
+        const parentloop: ?Value = if (ctx.getLocal("forloop")) |p| try p.clone(arena) else null;
 
         const length = items.len;
         for (items, 0..) |item, i| {
@@ -1856,4 +2081,82 @@ test "Template - for limit, offset and continue" {
     );
     try expectRender("32|12", "{% for i in (1..5) reversed limit: 2 offset: 1 %}{{ i }}{% endfor %}|{% for i in (1..5) limit: '2' %}{{ i }}{% endfor %}");
     try expectRender("abc|none", "{% for c in 'abc' %}{{ c }}{% endfor %}|{% for c in 5 %}x{% else %}none{% endfor %}");
+}
+
+fn expectRenderWithPartials(expected: []const u8, source: []const u8) !void {
+    const MapFileSystem = @import("file_system.zig").MapFileSystem;
+    var partials = MapFileSystem.init(testing.allocator);
+    defer partials.deinit();
+    try partials.put("product", "[{{ product }}|{{ title }}]");
+    try partials.put("card", "<{{ card }}{{ forloop.index }}>");
+    try partials.put("brk", "{% break %}X");
+    try partials.put("incr", "{% increment n %}");
+    try partials.put("sets", "{% assign leaked = 'yes' %}");
+    try partials.put("outer", "{% include 'product' %}");
+    try partials.put("self", "{% include 'self' %}");
+    try partials.put("snippets/item.liquid", "({{ item }})");
+
+    var tmpl = Template.init(testing.allocator);
+    defer tmpl.deinit();
+    tmpl.file_system = partials.fileSystem();
+    try tmpl.parse(source);
+    const output = try tmpl.render(testing.allocator, .{});
+    defer testing.allocator.free(output);
+    try testing.expectEqualStrings(expected, output);
+}
+
+fn expectRenderError(expected: anyerror, source: []const u8) !void {
+    const MapFileSystem = @import("file_system.zig").MapFileSystem;
+    var partials = MapFileSystem.init(testing.allocator);
+    defer partials.deinit();
+    try partials.put("self", "{% include 'self' %}");
+    try partials.put("outer", "{% include 'self' %}");
+
+    var tmpl = Template.init(testing.allocator);
+    defer tmpl.deinit();
+    tmpl.file_system = partials.fileSystem();
+    try tmpl.parse(source);
+    try testing.expectError(expected, tmpl.render(testing.allocator, .{}));
+}
+
+test "Template - include" {
+    try expectRenderWithPartials("[|]|[P|t]", "{% include 'product' %}|{% include 'product' with 'P', title: 't' %}");
+    // An array renders the partial once per item, with `for` or `with`.
+    try expectRenderWithPartials("[a|][b|]|[a|][b|]", "{% assign l = 'a,b' | split: ',' %}{% include 'product' for l %}|{% include 'PRODUCT' with l as product %}");
+    // A variable named like the partial is bound; outer variables are visible.
+    try expectRenderWithPartials("[auto|outer]", "{% assign product = 'auto' %}{% assign title = 'outer' %}{% include 'product' %}");
+    try expectRenderWithPartials("(x)", "{% include 'snippets/item' with 'x' %}");
+    try expectRenderWithPartials("[dyn|]", "{% assign t = 'product' %}{% include t with 'dyn' %}");
+    try expectRenderWithPartials("[p|]", "{% assign product = 'p' %}{% include 'outer' %}");
+}
+
+test "Template - include shares break, counters and assigns" {
+    try expectRenderWithPartials("1", "{% for i in (1..3) %}{{ i }}{% include 'brk' %}{{ i }}{% endfor %}");
+    try expectRenderWithPartials("012", "{% increment n %}{% increment n %}{% include 'incr' %}");
+    try expectRenderWithPartials("[yes]", "{% include 'sets' %}[{{ leaked }}]");
+}
+
+test "Template - render is isolated" {
+    try expectRenderWithPartials("[|][w|]", "{% assign product = 'auto' %}{% render 'product' %}{% render 'product' with 'w' %}");
+    try expectRenderWithPartials("[|t]", "{% assign title = 't' %}{% render 'product', title: title %}");
+    try expectRenderWithPartials("112233", "{% for i in (1..3) %}{{ i }}{% render 'brk' %}{{ i }}{% endfor %}");
+    try expectRenderWithPartials("010", "{% increment n %}{% increment n %}{% render 'incr' %}");
+    try expectRenderWithPartials("[]", "{% render 'sets' %}[{{ leaked }}]");
+}
+
+test "Template - render for provides forloop" {
+    try expectRenderWithPartials("<a1><b2>|<ab>", "{% assign l = 'a,b' | split: ',' %}{% render 'card' for l %}|{% render 'card' with l %}");
+}
+
+test "Template - include and render errors" {
+    try expectRenderError(error.TemplateNotFound, "{% include 'missing' %}");
+    try expectRenderError(error.IncludeNotAllowed, "{% render 'outer' %}");
+    try expectRenderError(error.NestingTooDeep, "{% include 'self' %}");
+    try expectRenderError(error.IllegalTemplateName, "{% include nothing %}");
+
+    var tmpl = Template.init(testing.allocator);
+    defer tmpl.deinit();
+    try testing.expectError(TemplateError.ParseError, tmpl.parse("{% render name %}"));
+    try tmpl.parse("{% include 'x' %}");
+    try testing.expectError(error.IncludesNotAllowed, tmpl.render(testing.allocator, .{}));
 }
