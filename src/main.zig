@@ -3,34 +3,41 @@ const liquid = @import("root.zig");
 const Template = liquid.Template;
 const Value = liquid.Value;
 const Context = liquid.Context;
+const Io = std.Io;
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+/// Upper bound on the size of a template or JSON context read from a file or stdin.
+const max_input_size: Io.Limit = .limited(1024 * 1024 * 10);
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
+
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     if (args.len < 2) {
-        try printUsage();
+        try printUsage(io);
         return;
     }
 
     const command = args[1];
     if (std.mem.eql(u8, command, "render")) {
-        try renderCommand(allocator, args[2..]);
+        try renderCommand(allocator, io, args[2..]);
     } else if (std.mem.eql(u8, command, "help") or std.mem.eql(u8, command, "--help") or std.mem.eql(u8, command, "-h")) {
-        try printUsage();
+        try printUsage(io);
     } else {
         std.debug.print("Unknown command: {s}\n", .{command});
-        try printUsage();
+        try printUsage(io);
     }
 }
 
-fn printUsage() !void {
-    const stdout = std.fs.File.stdout();
-    try stdout.writeAll(
+fn readStdinAlloc(allocator: std.mem.Allocator, io: Io) ![]u8 {
+    var buffer: [4096]u8 = undefined;
+    var stdin_reader = Io.File.stdin().readerStreaming(io, &buffer);
+    return stdin_reader.interface.allocRemaining(allocator, max_input_size);
+}
+
+fn printUsage(io: Io) !void {
+    try Io.File.stdout().writeStreamingAll(io,
         \\Usage: zliquid <command> [options]
         \\
         \\Commands:
@@ -52,7 +59,7 @@ fn printUsage() !void {
     );
 }
 
-fn renderCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
+fn renderCommand(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void {
     var template_file: ?[]const u8 = null;
     var context_file: ?[]const u8 = null;
     var template_from_stdin = false;
@@ -78,31 +85,23 @@ fn renderCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
     var template_owned = false;
 
     if (template_from_stdin) {
-        const stdin = std.fs.File.stdin();
-        template_source = try stdin.readToEndAlloc(allocator, 1024 * 1024 * 10);
+        template_source = try readStdinAlloc(allocator, io);
         template_owned = true;
 
         // If context also from stdin, split on double newline
         if (context_from_stdin) {
             if (std.mem.indexOf(u8, template_source, "\n\n")) |idx| {
-                const json_part = template_source[idx + 2 ..];
-                const tmpl_part = try allocator.dupe(u8, template_source[0..idx]);
-                allocator.free(template_source);
-                template_source = tmpl_part;
-
-                try doRender(allocator, template_source, json_part);
-                allocator.free(template_source);
+                defer allocator.free(template_source);
+                try doRender(allocator, io, template_source[0..idx], template_source[idx + 2 ..]);
                 return;
             }
         }
     } else if (template_file) |file| {
-        const f = try std.fs.cwd().openFile(file, .{});
-        defer f.close();
-        template_source = try f.readToEndAlloc(allocator, 1024 * 1024 * 10);
+        template_source = try Io.Dir.cwd().readFileAlloc(io, file, allocator, max_input_size);
         template_owned = true;
     } else {
         std.debug.print("Error: No template source specified\n", .{});
-        try printUsage();
+        try printUsage(io);
         return;
     }
     defer if (template_owned) allocator.free(template_source);
@@ -112,23 +111,18 @@ fn renderCommand(allocator: std.mem.Allocator, args: []const []const u8) !void {
     var json_owned = false;
 
     if (context_from_stdin and !template_from_stdin) {
-        const stdin = std.fs.File.stdin();
-        json_source = try stdin.readToEndAlloc(allocator, 1024 * 1024 * 10);
+        json_source = try readStdinAlloc(allocator, io);
         json_owned = true;
     } else if (context_file) |file| {
-        const f = try std.fs.cwd().openFile(file, .{});
-        defer f.close();
-        json_source = try f.readToEndAlloc(allocator, 1024 * 1024 * 10);
+        json_source = try Io.Dir.cwd().readFileAlloc(io, file, allocator, max_input_size);
         json_owned = true;
     }
     defer if (json_owned) allocator.free(json_source);
 
-    try doRender(allocator, template_source, json_source);
+    try doRender(allocator, io, template_source, json_source);
 }
 
-fn doRender(allocator: std.mem.Allocator, template_source: []const u8, json_source: []const u8) !void {
-    const stdout = std.fs.File.stdout();
-
+fn doRender(allocator: std.mem.Allocator, io: Io, template_source: []const u8, json_source: []const u8) !void {
     // Parse template
     var tmpl = Template.init(allocator);
     defer tmpl.deinit();
@@ -169,7 +163,7 @@ fn doRender(allocator: std.mem.Allocator, template_source: []const u8, json_sour
     };
     defer allocator.free(output);
 
-    try stdout.writeAll(output);
+    try Io.File.stdout().writeStreamingAll(io, output);
 }
 
 fn jsonToValue(allocator: std.mem.Allocator, json: std.json.Value) !Value {

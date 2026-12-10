@@ -66,7 +66,7 @@ pub const Value = union(enum) {
             },
             .object => |obj| blk: {
                 // Render object in Ruby inspect format: {"key"=>value}
-                var result = std.ArrayListUnmanaged(u8){};
+                var result = std.ArrayList(u8).empty;
                 defer result.deinit(allocator);
 
                 try result.append(allocator, '{');
@@ -312,7 +312,7 @@ test "Value.size" {
     try testing.expectEqual(@as(usize, 0), nil_value.size());
     try testing.expectEqual(@as(usize, 5), (Value{ .string = "hello" }).size());
 
-    const items = [_]Value{nil_value} ** 3;
+    const items: [3]Value = @splat(nil_value);
     try testing.expectEqual(@as(usize, 3), (Value{ .array = &items }).size());
 }
 

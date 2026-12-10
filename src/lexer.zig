@@ -54,7 +54,7 @@ pub const Lexer = struct {
 
     pub fn tokenize(source: []const u8, allocator: Allocator) ![]LexerToken {
         var lexer = init(source);
-        var tokens = std.ArrayListUnmanaged(LexerToken){};
+        var tokens = std.ArrayList(LexerToken).empty;
 
         while (lexer.pos < lexer.source.len) {
             lexer.skipWhitespace();

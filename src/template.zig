@@ -144,7 +144,7 @@ const FilterType = enum {
     minus,
     times,
     divided_by,
-    @"modulo",
+    modulo,
     abs,
     ceil,
     floor,
@@ -206,7 +206,7 @@ const FilterType = enum {
             .{ "minus", .minus },
             .{ "times", .times },
             .{ "divided_by", .divided_by },
-            .{ "modulo", .@"modulo" },
+            .{ "modulo", .modulo },
             .{ "abs", .abs },
             .{ "ceil", .ceil },
             .{ "floor", .floor },
@@ -280,7 +280,7 @@ pub const Template = struct {
         index: *usize,
         stop_tags: ?[]const []const u8,
     ) ParseError![]Node {
-        var nodes = std.ArrayListUnmanaged(Node){};
+        var nodes = std.ArrayList(Node).empty;
         var trim_next_text_left = false; // Whether to trim leading whitespace from next text
 
         while (index.* < tokens.len) {
@@ -292,7 +292,7 @@ pub const Template = struct {
 
                     // Trim leading whitespace if previous token had trim_right
                     if (trim_next_text_left) {
-                        text = std.mem.trimLeft(u8, text, " \t\r\n");
+                        text = std.mem.trimStart(u8, text, " \t\r\n");
                         trim_next_text_left = false;
                     }
 
@@ -300,7 +300,7 @@ pub const Template = struct {
                     if (index.* + 1 < tokens.len) {
                         const next_token = tokens[index.* + 1];
                         if ((next_token.type == .variable_start or next_token.type == .tag_start) and next_token.trim_left) {
-                            text = std.mem.trimRight(u8, text, " \t\r\n");
+                            text = std.mem.trimEnd(u8, text, " \t\r\n");
                         }
                     }
 
@@ -453,7 +453,7 @@ pub const Template = struct {
         const then_nodes = try self.parseNodesUntil(arena, tokens, index, &stop_tags);
 
         // Parse elsif branches
-        var elsif_list = std.ArrayListUnmanaged(ElsifBranch(Node)){};
+        var elsif_list = std.ArrayList(ElsifBranch(Node)).empty;
         while (index.* < tokens.len) {
             const tag_token = tokens[index.*];
             const tag_name = try self.getTagName(arena, tag_token.content);
@@ -581,7 +581,7 @@ pub const Template = struct {
         const case_expr = try parser.parseExpression();
 
         // Parse when branches
-        var when_list = std.ArrayListUnmanaged(WhenBranch(Node)){};
+        var when_list = std.ArrayList(WhenBranch(Node)).empty;
 
         while (index.* < tokens.len) {
             const tag_name = try self.getTagName(arena, tokens[index.*].content);
@@ -816,7 +816,7 @@ pub const Template = struct {
         index.* += 1; // Consume "raw" tag
 
         // Collect all content until endraw
-        var content = std.ArrayListUnmanaged(u8){};
+        var content = std.ArrayList(u8).empty;
 
         while (index.* < tokens.len) {
             const token = tokens[index.*];
@@ -892,7 +892,7 @@ pub const Template = struct {
         }
 
         // Parse comma-separated values
-        var values = std.ArrayListUnmanaged(Expression){};
+        var values = std.ArrayList(Expression).empty;
         var iter = std.mem.splitScalar(u8, values_str, ',');
         while (iter.next()) |val_str| {
             const trimmed_val = std.mem.trim(u8, val_str, " \t\r\n");
@@ -978,7 +978,7 @@ pub const Template = struct {
         const arena = ctx.allocator;
 
         // Render nodes
-        var output = std.ArrayListUnmanaged(u8){};
+        var output = std.ArrayList(u8).empty;
 
         for (self.nodes) |node| {
             switch (node) {
@@ -1361,7 +1361,7 @@ pub const Template = struct {
                 },
                 .capture => |capture| {
                     // Render body nodes into a temporary buffer
-                    var capture_output = std.ArrayListUnmanaged(u8){};
+                    var capture_output = std.ArrayList(u8).empty;
                     for (capture.getBodyNodes()) |body_node| {
                         switch (body_node) {
                             .text => |text| try capture_output.appendSlice(arena, text),
@@ -1453,10 +1453,10 @@ pub const Template = struct {
 
         switch (type_info) {
             .@"struct" => |struct_info| {
-                inline for (struct_info.fields) |field| {
-                    const value = @field(vars, field.name);
+                inline for (struct_info.field_names) |field_name| {
+                    const value = @field(vars, field_name);
                     const liquid_value = try self.toLiquidValue(allocator, value);
-                    try ctx.set(field.name, liquid_value);
+                    try ctx.set(field_name, liquid_value);
                 }
             },
             else => @compileError("vars must be a struct"),
@@ -1469,10 +1469,10 @@ pub const Template = struct {
         const type_info = @typeInfo(T);
 
         switch (type_info) {
-            .@"int", .comptime_int => {
+            .int, .comptime_int => {
                 return Value{ .number = @as(f64, @floatFromInt(value)) };
             },
-            .@"float", .comptime_float => {
+            .float, .comptime_float => {
                 return Value{ .number = @as(f64, @floatCast(value)) };
             },
             .bool => {
@@ -1763,7 +1763,7 @@ pub const Template = struct {
                 return try value.clone(allocator);
             },
 
-            .@"modulo" => {
+            .modulo => {
                 if (filter.args.len >= 1) {
                     const operand = try (try ctx.evaluate(filter.args[0])).toNumber();
                     return try math_filters.modulo(allocator, value, operand);

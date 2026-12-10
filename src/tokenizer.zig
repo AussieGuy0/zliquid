@@ -39,7 +39,7 @@ pub const Tokenizer = struct {
     }
 
     fn tokenize(self: *Tokenizer) !void {
-        var token_list = std.ArrayListUnmanaged(Token){};
+        var token_list = std.ArrayList(Token).empty;
 
         while (self.pos < self.source.len) {
             const token = try self.nextToken();

@@ -218,7 +218,7 @@ pub fn group_by(allocator: Allocator, value: Value, property: []const u8) !Value
 
         const gop = try groups.getOrPut(key);
         if (!gop.found_existing) {
-            gop.value_ptr.* = std.ArrayList(Value){};
+            gop.value_ptr.* = std.ArrayList(Value).empty;
         } else {
             allocator.free(key);
         }
@@ -274,7 +274,7 @@ pub fn where(allocator: Allocator, value: Value, property: []const u8, match_val
     }
 
     const arr = value.array;
-    var result = std.ArrayListUnmanaged(Value){};
+    var result = std.ArrayList(Value).empty;
 
     for (arr) |item| {
         if (item != .object) continue;
@@ -318,7 +318,7 @@ pub fn compact(allocator: Allocator, value: Value) !Value {
     }
 
     const arr = value.array;
-    var result = std.ArrayListUnmanaged(Value){};
+    var result = std.ArrayList(Value).empty;
 
     for (arr) |item| {
         if (item != .nil) {
@@ -336,7 +336,7 @@ pub fn uniq(allocator: Allocator, value: Value) !Value {
     }
 
     const arr = value.array;
-    var result = std.ArrayListUnmanaged(Value){};
+    var result = std.ArrayList(Value).empty;
 
     for (arr) |item| {
         // Check if item already exists in result

@@ -68,7 +68,7 @@ pub fn lstrip(allocator: Allocator, value: Value) !Value {
     const str = try value.toString(allocator);
     defer allocator.free(str);
 
-    const trimmed = std.mem.trimLeft(u8, str, " \t\r\n");
+    const trimmed = std.mem.trimStart(u8, str, " \t\r\n");
     return Value{ .string = try allocator.dupe(u8, trimmed) };
 }
 
@@ -77,7 +77,7 @@ pub fn rstrip(allocator: Allocator, value: Value) !Value {
     const str = try value.toString(allocator);
     defer allocator.free(str);
 
-    const trimmed = std.mem.trimRight(u8, str, " \t\r\n");
+    const trimmed = std.mem.trimEnd(u8, str, " \t\r\n");
     return Value{ .string = try allocator.dupe(u8, trimmed) };
 }
 
@@ -125,7 +125,7 @@ pub fn split(allocator: Allocator, value: Value, delimiter: []const u8) !Value {
     const str = try value.toString(allocator);
     defer allocator.free(str);
 
-    var parts = std.ArrayListUnmanaged(Value){};
+    var parts = std.ArrayList(Value).empty;
 
     var iter = std.mem.splitSequence(u8, str, delimiter);
     while (iter.next()) |part| {
@@ -243,7 +243,7 @@ pub fn strip_html(allocator: Allocator, value: Value) !Value {
     const str = try value.toString(allocator);
     defer allocator.free(str);
 
-    var result = std.ArrayListUnmanaged(u8){};
+    var result = std.ArrayList(u8).empty;
     var in_tag = false;
 
     for (str) |c| {
@@ -264,7 +264,7 @@ pub fn strip_newlines(allocator: Allocator, value: Value) !Value {
     const str = try value.toString(allocator);
     defer allocator.free(str);
 
-    var result = std.ArrayListUnmanaged(u8){};
+    var result = std.ArrayList(u8).empty;
 
     for (str) |c| {
         if (c != '\n' and c != '\r') {
@@ -309,7 +309,7 @@ pub fn escape(allocator: Allocator, value: Value) !Value {
     const str = try value.toString(allocator);
     defer allocator.free(str);
 
-    var result = std.ArrayListUnmanaged(u8){};
+    var result = std.ArrayList(u8).empty;
 
     for (str) |c| {
         switch (c) {
@@ -330,7 +330,7 @@ pub fn url_encode(allocator: Allocator, value: Value) !Value {
     const str = try value.toString(allocator);
     defer allocator.free(str);
 
-    var result = std.ArrayListUnmanaged(u8){};
+    var result = std.ArrayList(u8).empty;
 
     for (str) |c| {
         if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '-' or c == '_' or c == '.' or c == '~') {
@@ -353,7 +353,7 @@ pub fn url_decode(allocator: Allocator, value: Value) !Value {
     const str = try value.toString(allocator);
     defer allocator.free(str);
 
-    var result = std.ArrayListUnmanaged(u8){};
+    var result = std.ArrayList(u8).empty;
     var i: usize = 0;
 
     while (i < str.len) {

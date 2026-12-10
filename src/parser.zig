@@ -101,7 +101,7 @@ pub const Parser = struct {
 
     /// Parse variable lookups like .name or [0]
     fn parseVariableLookups(self: *Parser) ParserError![]Lookup {
-        var lookups = std.ArrayListUnmanaged(Lookup){};
+        var lookups = std.ArrayList(Lookup).empty;
 
         while (self.pos < self.tokens.len) {
             const token = self.tokens[self.pos];
@@ -199,7 +199,7 @@ pub const Parser = struct {
 
     /// Parse filters: | upcase | replace: 'a', 'b'
     pub fn parseFilters(self: *Parser) ParserError![]Filter {
-        var filters = std.ArrayListUnmanaged(Filter){};
+        var filters = std.ArrayList(Filter).empty;
 
         while (self.pos < self.tokens.len and self.tokens[self.pos].type == .pipe) {
             self.pos += 1; // consume |
@@ -212,7 +212,7 @@ pub const Parser = struct {
             self.pos += 1;
 
             // Optional arguments after :
-            var args = std.ArrayListUnmanaged(Expression){};
+            var args = std.ArrayList(Expression).empty;
             if (self.pos < self.tokens.len and self.tokens[self.pos].type == .colon) {
                 self.pos += 1; // consume :
 

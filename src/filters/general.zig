@@ -67,7 +67,7 @@ pub fn date(allocator: Allocator, value: Value, format: []const u8) !Value {
     const month_abbrev = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
 
     // Build output by processing format string
-    var result = std.ArrayList(u8){};
+    var result = std.ArrayList(u8).empty;
     defer result.deinit(allocator);
 
     var i: usize = 0;
@@ -83,7 +83,7 @@ pub fn date(allocator: Allocator, value: Value, format: []const u8) !Value {
                 'm' => {
                     if (no_padding) {
                         const m = std.fmt.parseInt(u8, month_str, 10) catch 0;
-                        try result.writer(allocator).print("{d}", .{m});
+                        try result.print(allocator, "{d}", .{m});
                     } else {
                         try result.appendSlice(allocator, month_str);
                     }
@@ -101,7 +101,7 @@ pub fn date(allocator: Allocator, value: Value, format: []const u8) !Value {
                 'd' => {
                     if (no_padding) {
                         const d = std.fmt.parseInt(u8, day_str, 10) catch 0;
-                        try result.writer(allocator).print("{d}", .{d});
+                        try result.print(allocator, "{d}", .{d});
                     } else {
                         try result.appendSlice(allocator, day_str);
                     }

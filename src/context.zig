@@ -10,10 +10,10 @@ const Condition = @import("ast.zig").Condition;
 /// Manages variable scopes and provides variable lookup
 pub const Context = struct {
     allocator: Allocator,
-    scopes: std.ArrayListUnmanaged(std.StringHashMap(Value)),
+    scopes: std.ArrayList(std.StringHashMap(Value)),
 
     pub fn init(allocator: Allocator) !Context {
-        var scopes = std.ArrayListUnmanaged(std.StringHashMap(Value)){};
+        var scopes = std.ArrayList(std.StringHashMap(Value)).empty;
         // Start with one scope
         const initial_scope = std.StringHashMap(Value).init(allocator);
         try scopes.append(allocator, initial_scope);
