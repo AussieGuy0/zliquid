@@ -29,6 +29,9 @@ const Comment = @import("tags/raw.zig").Comment;
 const Increment = @import("tags/increment.zig").Increment;
 const Decrement = @import("tags/increment.zig").Decrement;
 const Cycle = @import("tags/cycle.zig").Cycle;
+const TableRow = @import("tags/tablerow.zig").TableRow;
+const TablerowloopVar = @import("tags/tablerow.zig").TablerowloopVar;
+const tablerowAttributeInteger = @import("tags/tablerow.zig").attributeInteger;
 const LexerError = @import("lexer.zig").LexerError;
 const ParserError = @import("parser.zig").ParserError;
 
@@ -57,6 +60,9 @@ pub const Node = union(enum) {
     increment: Increment,
     decrement: Decrement,
     cycle: Cycle,
+    tablerow: TableRow(Node),
+    /// A sequence of nodes, e.g. the tags of a `{% liquid %}` tag.
+    block: []Node,
 
     pub fn deinit(self: Node, allocator: Allocator) void {
         switch (self) {
@@ -75,6 +81,11 @@ pub const Node = union(enum) {
             .increment => |inc| inc.deinit(allocator),
             .decrement => |dec| dec.deinit(allocator),
             .cycle => |cyc| cyc.deinit(allocator),
+            .tablerow => |t| t.deinit(allocator),
+            .block => |nodes| {
+                for (nodes) |n| n.deinit(allocator);
+                allocator.free(nodes);
+            },
         }
     }
 };
@@ -415,11 +426,85 @@ pub const Template = struct {
             return Node{ .decrement = Decrement{ .variable_name = try arena.dupe(u8, var_name) } };
         } else if (std.mem.eql(u8, tag_name, "cycle")) {
             return try self.parseCycleTag(arena, tokens, index);
+        } else if (std.mem.eql(u8, tag_name, "echo")) {
+            // `{% echo expr | filters %}` is the same as `{{ expr | filters }}`.
+            index.* += 1;
+            const markup = std.mem.trim(u8, trimmed[4..], " \t\r\n");
+            if (markup.len == 0) return null;
+            return Node{ .variable = try self.parseVariable(arena, markup) };
+        } else if (std.mem.eql(u8, tag_name, "liquid")) {
+            index.* += 1;
+            return try self.parseLiquidTag(arena, trimmed[6..]);
+        } else if (std.mem.eql(u8, tag_name, "tablerow")) {
+            return try self.parseTablerow(arena, tokens, index);
         }
 
         // Unknown tag - skip it
         index.* += 1;
         return null;
+    }
+
+    /// Parse the body of a `{% liquid %}` tag: one tag per line, without
+    /// delimiters. Lines starting with `#` are comments.
+    fn parseLiquidTag(self: *Template, arena: Allocator, markup: []const u8) ParseError!?Node {
+        var line_tokens = std.ArrayList(Token).empty;
+        var lines = std.mem.splitScalar(u8, markup, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0 or line[0] == '#') continue;
+            try line_tokens.append(arena, Token.init(.tag_start, line, 0, 0));
+        }
+        var line_index: usize = 0;
+        return Node{ .block = try self.parseNodesUntil(arena, line_tokens.items, &line_index, null) };
+    }
+
+    /// Parse `{% tablerow item in collection cols:2 limit:3 offset:1 %}...{% endtablerow %}`.
+    fn parseTablerow(self: *Template, arena: Allocator, tokens: []const Token, index: *usize) ParseError!?Node {
+        const markup = std.mem.trim(u8, tokens[index.*].content, " \t\r\n")["tablerow".len..];
+        index.* += 1;
+
+        const lexed = try Lexer.tokenize(std.mem.trim(u8, markup, " \t\r\n"), arena);
+        var parser = Parser.init(arena, lexed);
+
+        if (!parser.look(.identifier)) return TemplateError.ParseError;
+        const variable_name = try arena.dupe(u8, lexed[parser.pos].value);
+        parser.pos += 1;
+        if (!parser.look(.identifier) or !std.mem.eql(u8, lexed[parser.pos].value, "in")) return TemplateError.ParseError;
+        parser.pos += 1;
+
+        var node = TableRow(Node){
+            .variable_name = variable_name,
+            .collection = try parser.parseExpression(),
+            .body_nodes = &.{},
+        };
+
+        // `key: value` attributes, optionally separated by commas.
+        while (parser.pos < lexed.len and lexed[parser.pos].type != .end_of_string) {
+            if (parser.look(.comma)) {
+                parser.pos += 1;
+                continue;
+            }
+            if (!parser.look(.identifier) or !parser.lookAhead(.colon, 1)) {
+                parser.pos += 1; // Ignore anything else, as Ruby's lax parser does.
+                continue;
+            }
+            const key = lexed[parser.pos].value;
+            parser.pos += 2;
+            const value = try parser.parseExpression();
+            if (std.mem.eql(u8, key, "cols")) {
+                node.cols = value;
+            } else if (std.mem.eql(u8, key, "limit")) {
+                node.limit = value;
+            } else if (std.mem.eql(u8, key, "offset")) {
+                node.offset = value;
+            }
+        }
+
+        const stop_tags = [_][]const u8{"endtablerow"};
+        node.body_nodes = try self.parseNodesUntil(arena, tokens, index, &stop_tags);
+        if (index.* < tokens.len and tokens[index.*].type == .tag_start) index.* += 1; // endtablerow
+
+        return Node{ .tablerow = node };
     }
 
     /// Parse an if block: {% if cond %}...{% elsif cond %}...{% else %}...{% endif %}
@@ -1018,6 +1103,11 @@ pub const Template = struct {
                     const interrupt = try self.renderFor(arena, ctx, for_loop, output);
                     if (interrupt != .none) return interrupt;
                 },
+                .tablerow => |tablerow| try self.renderTablerow(arena, ctx, tablerow, output),
+                .block => |block_nodes| {
+                    const interrupt = try self.renderNodes(arena, ctx, block_nodes, output);
+                    if (interrupt != .none) return interrupt;
+                },
                 .break_node => return .break_loop,
                 .continue_node => return .continue_loop,
                 .capture => |capture| {
@@ -1116,6 +1206,72 @@ pub const Template = struct {
             }
         }
         return .none;
+    }
+
+    /// Render a `tablerow` loop as HTML table rows and cells, as Ruby Liquid does.
+    fn renderTablerow(
+        self: *const Template,
+        arena: Allocator,
+        ctx: *Context,
+        tablerow: TableRow(Node),
+        output: *std.ArrayList(u8),
+    ) anyerror!void {
+        const collection = try ctx.evaluate(tablerow.collection);
+
+        // Items as Ruby's `each` yields them: hashes give [key, value] pairs,
+        // a string is a single item, other scalars give nothing.
+        const all_items: []const Value = switch (collection) {
+            .nil => return,
+            .bool => |b| if (b) &.{} else return,
+            .array => |arr| arr,
+            .string => |str| if (str.len == 0) &.{} else try arena.dupe(Value, &.{collection}),
+            .object => |obj| blk: {
+                const pairs = try arena.alloc(Value, obj.count());
+                var it = obj.iterator();
+                var n: usize = 0;
+                while (it.next()) |entry| : (n += 1) {
+                    const pair = try arena.alloc(Value, 2);
+                    pair[0] = .{ .string = entry.key_ptr.* };
+                    pair[1] = entry.value_ptr.*;
+                    pairs[n] = .{ .array = pair };
+                }
+                break :blk pairs;
+            },
+            else => &.{},
+        };
+
+        // Keep items with offset <= index < offset + limit.
+        // (A string is always its single item: Ruby ignores offset/limit for it.)
+        const sliceable = collection != .string;
+        const from: i64 = if (!sliceable) 0 else if (tablerow.offset) |e| try tablerowAttributeInteger(try ctx.evaluate(e)) else 0;
+        const to: ?i64 = if (!sliceable) null else if (tablerow.limit) |e| from +| try tablerowAttributeInteger(try ctx.evaluate(e)) else null;
+        const len: i64 = @intCast(all_items.len);
+        const start: usize = @intCast(std.math.clamp(from, 0, len));
+        const end: usize = @intCast(std.math.clamp(to orelse len, @as(i64, @intCast(start)), len));
+        const items = all_items[start..end];
+
+        const cols: i64 = if (tablerow.cols) |e| try tablerowAttributeInteger(try ctx.evaluate(e)) else @intCast(items.len);
+
+        try output.appendSlice(arena, "<tr class=\"row1\">\n");
+        try ctx.push();
+        defer ctx.pop();
+
+        var loop = TablerowloopVar{ .length = items.len, .cols = cols };
+        for (items) |item| {
+            try ctx.set(tablerow.variable_name, try item.clone(arena));
+            try ctx.set("tablerowloop", try loop.toValue(arena));
+
+            try output.print(arena, "<td class=\"col{d}\">", .{loop.col});
+            const interrupt = try self.renderNodes(arena, ctx, tablerow.body_nodes, output);
+            try output.appendSlice(arena, "</td>");
+            if (interrupt == .break_loop) break;
+
+            if (loop.colLast() and !loop.isLast()) {
+                try output.print(arena, "</tr>\n<tr class=\"row{d}\">", .{loop.row + 1});
+            }
+            loop.increment();
+        }
+        try output.appendSlice(arena, "</tr>\n");
     }
 
     /// The integer value of a counter variable (0 when unset).
@@ -1604,5 +1760,55 @@ test "Template - negative and string array indexes" {
     try expectRender(
         "3||1|3|",
         "{% assign a = '1,2,3' | split: ',' %}{{ a[-1] }}|{{ a[-10] }}|{{ a[0] }}|{{ a['size'] }}|{{ a['x'] }}",
+    );
+}
+
+test "Template - echo tag" {
+    try expectRender("HI|1-2", "{% echo 'hi' | upcase %}|{% assign a = '1,2' | split: ',' %}{% echo a | join: '-' %}");
+}
+
+test "Template - liquid tag" {
+    try expectRender(
+        "HI!12|HI",
+        \\{% liquid assign x = "hi" | upcase
+        \\  # a comment
+        \\  if x == "HI"
+        \\    echo x | append: "!"
+        \\  endif
+        \\  for i in (1..3)
+        \\    echo i
+        \\    if i == 2
+        \\      break
+        \\    endif
+        \\  endfor
+        \\%}|{{ x }}
+        ,
+    );
+    try expectRender("captured", "{% liquid\n capture c\n echo 'captured'\n endcapture\n echo c\n%}");
+    try expectRender("13", "{% for i in (1..3) %}{% liquid if i == 2\ncontinue\nendif\necho i %}{% endfor %}");
+}
+
+test "Template - tablerow tag" {
+    try expectRender(
+        "<tr class=\"row1\">\n<td class=\"col1\">1</td><td class=\"col2\">2</td></tr>\n<tr class=\"row2\"><td class=\"col1\">3</td></tr>\n",
+        "{% tablerow i in (1..3) cols:2 %}{{ i }}{% endtablerow %}",
+    );
+    try expectRender(
+        "<tr class=\"row1\">\n<td class=\"col1\">2</td><td class=\"col2\">3</td></tr>\n",
+        "{% tablerow i in (1..5) limit:2 offset:1 %}{{ i }}{% endtablerow %}",
+    );
+    try expectRender(
+        "<tr class=\"row1\">\n<td class=\"col1\">1truefalse</td><td class=\"col2\">2falsetrue</td></tr>\n",
+        "{% tablerow i in (1..2) %}{{ tablerowloop.index }}{{ tablerowloop.first }}{{ tablerowloop.col_last }}{% endtablerow %}",
+    );
+    try expectRender(
+        "<tr class=\"row1\">\n<td class=\"col1\">1</td><td class=\"col2\"></td></tr>\n",
+        "{% tablerow i in (1..3) %}{% if i == 2 %}{% break %}{% endif %}{{ i }}{% endtablerow %}",
+    );
+    try expectRender("", "{% tablerow i in nothing %}x{% endtablerow %}");
+    try expectRender("", "{% tablerow i in false %}x{% endtablerow %}");
+    try expectRender(
+        "<tr class=\"row1\">\n<td class=\"col1\">abc</td></tr>\n",
+        "{% tablerow a in 'abc' limit: 0 offset: 5 %}{{ a }}{% endtablerow %}",
     );
 }

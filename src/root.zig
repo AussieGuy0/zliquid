@@ -31,4 +31,5 @@ test {
     _ = @import("filters/general.zig");
     _ = @import("filters/date.zig");
     _ = @import("filters/common.zig");
+    _ = @import("tags/tablerow.zig");
 }
