@@ -11,6 +11,7 @@ pub const FileSystem = @import("file_system.zig").FileSystem;
 pub const MapFileSystem = @import("file_system.zig").MapFileSystem;
 pub const DirFileSystem = @import("file_system.zig").DirFileSystem;
 pub const Value = @import("value.zig").Value;
+pub const Drop = Value.Drop;
 pub const Context = @import("context.zig").Context;
 pub const Expression = @import("ast.zig").Expression;
 pub const Filter = @import("ast.zig").Filter;

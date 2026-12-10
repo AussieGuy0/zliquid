@@ -1525,12 +1525,12 @@ pub const Template = struct {
                 // Each `when` value that matches renders the body (so `when 'a', 'a'`
                 // renders it twice, as in Ruby Liquid); `else` renders only if
                 // nothing matched before it.
-                const case_value = try ctx.evaluate(case_block.expression);
+                const case_value = try ctx.conditionValue(try ctx.evaluate(case_block.expression));
                 var matched = false;
                 for (case_block.branches) |branch| {
                     switch (branch) {
                         .when => |w| for (w.values) |value_expr| {
-                            const when_value = try ctx.evaluate(value_expr);
+                            const when_value = try ctx.conditionValue(try ctx.evaluate(value_expr));
                             if (Context.liquidEquals(case_block.expression, case_value, value_expr, when_value)) {
                                 matched = true;
                                 const interrupt = try self.renderNodes(arena, ctx, w.nodes, output);
@@ -1753,6 +1753,9 @@ pub const Template = struct {
     fn toLiquidValue(_: *const Template, allocator: Allocator, value: anytype) Allocator.Error!Value {
         const T = @TypeOf(value);
         const type_info = @typeInfo(T);
+        // Liquid values (cloned) and drops pass through.
+        if (T == Value) return value.clone(allocator);
+        if (T == Value.Drop) return .{ .drop = value };
 
         switch (type_info) {
             .int, .comptime_int => {
@@ -1807,6 +1810,14 @@ pub const Template = struct {
         };
     }
 
+    /// A collection drop as an array of its items (for `size`, `first`, `last`).
+    fn collectionValue(allocator: Allocator, value: Value) !Value {
+        if (value == .drop) {
+            if (try value.drop.items(allocator)) |list| return .{ .array = list };
+        }
+        return value;
+    }
+
     /// Apply a filter to a value
     fn applyFilter(self: *const Template, allocator: Allocator, ctx: *const Context, value: Value, filter: Filter) !Value {
         // Ruby's ArgumentError for a wrong number of arguments; keyword
@@ -1851,7 +1862,7 @@ pub const Template = struct {
             .downcase => string_filters.downcase(a, value),
             .capitalize => string_filters.capitalize(a, value),
             // `Integer#size` is its width in bytes, which Liquid exposes.
-            .size => if (value == .integer) Value{ .integer = 8 } else string_filters.size(value),
+            .size => if (value == .integer) Value{ .integer = 8 } else string_filters.size(try collectionValue(a, value)),
             .strip => string_filters.strip(a, value),
             .lstrip => string_filters.lstrip(a, value),
             .rstrip => string_filters.rstrip(a, value),
@@ -1882,8 +1893,8 @@ pub const Template = struct {
 
             // Array filters
             .join => array_filters.join(a, value, try args.opt(0)),
-            .first => array_filters.first(a, value),
-            .last => array_filters.last(value),
+            .first => array_filters.first(a, try collectionValue(a, value)),
+            .last => array_filters.last(try collectionValue(a, value)),
             .reverse => array_filters.reverse(a, value),
             .concat => array_filters.concat(a, value, try args.arg(0)),
             .sort => array_filters.sort(a, value, try args.opt(0)),
@@ -2411,6 +2422,98 @@ test "render sees the input data" {
     const output = try tmpl.render(testing.allocator, .{ .shop = "My Shop" });
     defer testing.allocator.free(output);
     try testing.expectEqualStrings("[My Shop||1][mine||]", output);
+}
+
+const TestProduct = struct {
+    title: []const u8,
+    cents: i64,
+    lookups: *usize,
+
+    pub fn liquidGet(self: *const TestProduct, allocator: Allocator, key: []const u8) !?Value {
+        self.lookups.* += 1;
+        if (std.mem.eql(u8, key, "title")) return Value{ .string = self.title };
+        if (std.mem.eql(u8, key, "price")) {
+            return Value{ .string = try std.fmt.allocPrint(allocator, "${d}.{d:0>2}", .{ @as(u64, @intCast(@divTrunc(self.cents, 100))), @as(u64, @intCast(@mod(self.cents, 100))) }) };
+        }
+        if (std.mem.eql(u8, key, "broken")) return error.ProductUnavailable;
+        return null;
+    }
+
+    pub fn liquidWrite(self: *const TestProduct, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("Product({s})", .{self.title});
+    }
+};
+
+const TestRange = struct {
+    n: i64,
+
+    pub fn liquidGet(_: *const TestRange, _: Allocator, key: []const u8) !?Value {
+        if (std.mem.eql(u8, key, "kind")) return Value{ .string = "range" };
+        return null;
+    }
+
+    pub fn liquidItems(self: *const TestRange, allocator: Allocator) ![]const Value {
+        const list = try allocator.alloc(Value, @intCast(self.n));
+        for (list, 0..) |*v, i| v.* = .{ .integer = @intCast(i + 1) };
+        return list;
+    }
+};
+
+const TestFlag = struct {
+    on: bool,
+
+    pub fn liquidGet(_: *const TestFlag, _: Allocator, _: []const u8) !?Value {
+        return null;
+    }
+
+    pub fn liquidValue(self: *const TestFlag, _: Allocator) !Value {
+        return .{ .bool = self.on };
+    }
+};
+
+fn expectRenderDrops(expected: []const u8, source: []const u8) !void {
+    var lookups: usize = 0;
+    const product: TestProduct = .{ .title = "Shoes", .cents = 1999, .lookups = &lookups };
+    const range: TestRange = .{ .n = 3 };
+    const off: TestFlag = .{ .on = false };
+
+    var tmpl = Template.init(testing.allocator);
+    defer tmpl.deinit();
+    tmpl.inline_errors = true;
+    try tmpl.parse(source);
+    const output = try tmpl.render(testing.allocator, .{
+        .product = Value.Drop.of(&product),
+        .range = Value.Drop.of(&range),
+        .off = Value.Drop.of(&off),
+    });
+    defer testing.allocator.free(output);
+    try testing.expectEqualStrings(expected, output);
+}
+
+test "drops" {
+    // Properties are computed when looked up.
+    try expectRenderDrops("Shoes $19.99|Shoes||Product(Shoes)", "{{ product.title }} {{ product.price }}|{{ product['title'] }}|{{ product.nope }}|{{ product }}");
+    try expectRenderDrops("SHOES|Product(Shoes)!|Shoes", "{{ product.title | upcase }}|{{ product | append: '!' }}|{{ product | map: 'title' | join }}");
+    // Drops can be assigned, compared and passed to partials' arguments.
+    try expectRenderDrops("Shoes|yes|no", "{% assign p = product %}{{ p.title }}|{% if p == product %}yes{% endif %}|{% if product == range %}yes{% else %}no{% endif %}");
+    // Collection drops: for loops, size/first/last, array filters, indexes, contains.
+    try expectRenderDrops("123|3|1|3|3,2,1|6|2|range|yes", "{% for i in range %}{{ i }}{% endfor %}|{{ range.size }}|{{ range.first }}|{{ range | last }}|{{ range | reverse | join: ',' }}|{{ range | sum }}|{{ range[1] }}|{{ range.kind }}|{% if range contains 2 %}yes{% endif %}");
+    // The condition value (Ruby's to_liquid_value).
+    try expectRenderDrops("off|false|", "{% if off %}on{% else %}off{% endif %}|{% case off %}{% when false %}false{% endcase %}|{{ off }}");
+    // Errors from callbacks fail the render (here written inline).
+    try expectRenderDrops("Liquid error (line 1): ProductUnavailable", "{{ product.broken }}");
+}
+
+test "drop lookups are lazy" {
+    var lookups: usize = 0;
+    const product: TestProduct = .{ .title = "Shoes", .cents = 1999, .lookups = &lookups };
+    var tmpl = Template.init(testing.allocator);
+    defer tmpl.deinit();
+    try tmpl.parse("{% if false %}{{ product.title }}{% endif %}{{ product.price }}");
+    const output = try tmpl.render(testing.allocator, .{ .product = Value.Drop.of(&product) });
+    defer testing.allocator.free(output);
+    try testing.expectEqualStrings("$19.99", output);
+    try testing.expectEqual(@as(usize, 1), lookups);
 }
 
 test "self passed to render keeps its context" {

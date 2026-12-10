@@ -7,9 +7,13 @@ const Allocator = std.mem.Allocator;
 const value_mod = @import("../value.zig");
 const Value = value_mod.Value;
 
-/// Errors a filter can raise. Each maps to a Liquid error message in
-/// `template.errorMessage`.
-pub const FilterError = error{
+/// Errors a filter can raise: the known ones below, or an error from a
+/// drop's callbacks.
+pub const FilterError = anyerror;
+
+/// The errors filters raise themselves. Each maps to a Liquid error message
+/// in `template.errorMessage`.
+pub const KnownFilterError = error{
     OutOfMemory,
     /// "divided by 0"
     ZeroDivision,
@@ -93,9 +97,15 @@ fn parseStrictInteger(raw: []const u8) ?i64 {
 
 /// Liquid's `InputIterator`: arrays are flattened recursively, a hash becomes a
 /// one-item list, nil becomes empty, and any other value becomes a one-item list.
-pub fn inputList(allocator: Allocator, v: Value) Allocator.Error![]const Value {
+pub fn inputList(allocator: Allocator, v: Value) FilterError![]const Value {
     switch (v) {
         .nil => return &.{},
+        .drop => |drop| {
+            if (try drop.items(allocator)) |list| return inputList(allocator, .{ .array = list });
+            const one = try allocator.alloc(Value, 1);
+            one[0] = v;
+            return one;
+        },
         .array => |arr| {
             var nested = false;
             for (arr) |item| {
@@ -127,7 +137,7 @@ fn flattenInto(allocator: Allocator, out: *std.ArrayList(Value), arr: []const Va
 /// Ruby's `item[property]` for the values Liquid filters see: hash lookup for
 /// hashes, integer index for arrays, substring match for strings; other values
 /// don't respond to `[]` (null).
-pub fn lookupProperty(allocator: Allocator, item: Value, property: Value) Allocator.Error!?Value {
+pub fn lookupProperty(allocator: Allocator, item: Value, property: Value) FilterError!?Value {
     switch (item) {
         .object => |obj| {
             const key = try toStr(allocator, property);
@@ -147,7 +157,7 @@ pub fn lookupProperty(allocator: Allocator, item: Value, property: Value) Alloca
             if (std.mem.indexOf(u8, s, property.string) != null) return property;
             return Value{ .nil = {} };
         },
-        .self_drop => |drop| return drop.get(try toStr(allocator, property)),
+        .drop => |drop| return (try drop.vtable.get(drop.ptr, allocator, try toStr(allocator, property))) orelse Value{ .nil = {} },
         else => return null,
     }
 }

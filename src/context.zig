@@ -12,9 +12,9 @@ const Condition = @import("ast.zig").Condition;
 /// Variable lookup follows Ruby Liquid: block scopes (loop variables) first,
 /// then assigned variables, then `increment`/`decrement` counters, then the
 /// input data (the outermost scope, filled with `set` before rendering).
-/// Errors evaluating an expression: out of memory, or a range bound that
-/// isn't an integer.
-pub const EvalError = error{ OutOfMemory, InvalidInteger };
+/// Errors evaluating an expression: out of memory, a range bound that isn't
+/// an integer, or any error from a drop's callbacks.
+pub const EvalError = anyerror;
 
 pub const Context = struct {
     allocator: Allocator,
@@ -204,14 +204,30 @@ pub const Context = struct {
         return null;
     }
 
-    /// A `self` value viewing this context. It must not outlive the context.
+    /// A `self` value viewing this context (Ruby Liquid's SelfDrop):
+    /// `self.x` / `self['x']` look `x` up when they run, so later assigns and
+    /// loop variables are visible, and passed to `render` it still reads this
+    /// context. It must not outlive the context.
     pub fn selfDrop(self: *const Context) Value {
-        return .{ .self_drop = .{ .context = self, .lookupFn = lookupSelf } };
+        return .{ .drop = .{ .ptr = self, .vtable = &self_drop_vtable } };
     }
 
-    fn lookupSelf(context: *const anyopaque, key: []const u8) ?Value {
-        const self: *const Context = @ptrCast(@alignCast(context));
-        return self.get(key);
+    const self_drop_vtable: Value.Drop.VTable = .{ .get = selfGet, .write = selfWrite };
+
+    fn selfGet(ptr: *const anyopaque, allocator: Allocator, key: []const u8) anyerror!?Value {
+        const self: *const Context = @ptrCast(@alignCast(ptr));
+        const value = self.get(key) orelse return null;
+        return try value.clone(allocator);
+    }
+
+    fn selfWrite(_: *const anyopaque, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll("Liquid::SelfDrop");
+    }
+
+    /// The value a condition tests or compares: a drop's `value` callback
+    /// (Ruby's `to_liquid_value`), anything else as it is.
+    pub fn conditionValue(self: *const Context, value: Value) !Value {
+        return if (value == .drop) value.drop.conditionValue(self.allocator) else value;
     }
 
     /// Evaluate an expression to a value
@@ -360,8 +376,8 @@ pub const Context = struct {
                         }
                         return Value{ .nil = {} };
                     },
-                    // `self.x` is the variable `x` (even `size`, `first`, `last`).
-                    .self_drop => |drop| return try drop.get(prop_name).clone(self.allocator),
+                    // A drop's property (`self.x` is the variable `x`, even `size`).
+                    .drop => |drop| return (try drop.property(self.allocator, prop_name)) orelse .nil,
                     // Ruby's Integer#size: bytes in the machine representation.
                     .integer => return if (std.mem.eql(u8, prop_name, "size")) Value{ .integer = 8 } else .nil,
                     else => return Value{ .nil = {} },
@@ -372,11 +388,11 @@ pub const Context = struct {
                 const idx_value = try self.evaluate(idx_expr.*);
 
                 // `x["name"]` only finds a hash key (`x["size"]` is not `x.size`),
-                // except on `self`, which looks up the variable.
+                // or a drop's property.
                 if (idx_value == .string) {
                     switch (value) {
                         .object => |obj| return if (obj.get(idx_value.string)) |v| try v.clone(self.allocator) else .nil,
-                        .self_drop => return self.applyLookup(value, .{ .property = idx_value.string }),
+                        .drop => |drop| return (try drop.vtable.get(drop.ptr, self.allocator, idx_value.string)) orelse .nil,
                         else => return .nil,
                     }
                 }
@@ -401,6 +417,11 @@ pub const Context = struct {
                         }
                         return Value{ .nil = {} };
                     },
+                    // A collection drop's item.
+                    .drop => |drop| {
+                        const list = (try drop.items(self.allocator)) orelse return .nil;
+                        return self.applyLookup(.{ .array = list }, lookup);
+                    },
                     else => return Value{ .nil = {} },
                 }
             },
@@ -424,6 +445,10 @@ pub const Context = struct {
                 return false;
             },
             .object => |obj| return right == .string and obj.contains(right.string),
+            .drop => |drop| {
+                const list = (try drop.items(self.allocator)) orelse return false;
+                return self.containsValue(.{ .array = list }, right);
+            },
             else => return false,
         }
     }
@@ -520,15 +545,15 @@ pub const Context = struct {
 
     /// Evaluate a condition to a boolean
     pub fn evaluateCondition(self: *const Context, condition: Condition) !bool {
-        // Evaluate left expression
-        const left_value = try self.evaluate(condition.left);
+        // Evaluate left expression (a drop by its condition value)
+        const left_value = try self.conditionValue(try self.evaluate(condition.left));
 
         const result = blk: {
             // If no operator, just check truthiness
             if (condition.operator == null) break :blk left_value.isTruthy();
 
             // Evaluate right expression
-            const right_value = try self.evaluate(condition.right.?);
+            const right_value = try self.conditionValue(try self.evaluate(condition.right.?));
 
             if (std.mem.eql(u8, condition.operator.?, "==")) {
                 break :blk liquidEquals(condition.left, left_value, condition.right.?, right_value);

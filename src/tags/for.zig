@@ -70,6 +70,8 @@ pub fn collectionItems(allocator: Allocator, value: Value) ![]const Value {
             }
             break :blk pairs;
         },
+        // A collection drop's items; other drops have none.
+        .drop => |drop| (try drop.items(allocator)) orelse &.{},
         else => &.{},
     };
 }

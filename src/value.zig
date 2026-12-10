@@ -12,27 +12,104 @@ pub const Value = union(enum) {
     string: []const u8,
     array: []const Value,
     object: Object,
-    /// Liquid's `self`: a live view of the variables of the context that
-    /// created it (see `SelfDrop`).
-    self_drop: SelfDrop,
+    /// A value provided by the host program through callbacks (Ruby
+    /// Liquid's drops): properties computed on demand, and optionally its
+    /// own output, condition value and items. See `Drop`.
+    drop: Drop,
 
     pub const Object = ObjectMap;
 
-    /// Ruby Liquid's `SelfDrop`. `self.x` / `self['x']` look `x` up in the
-    /// context the drop came from at the time of the lookup, so it sees
-    /// variables assigned later and loop variables. Passed to `render`, it
-    /// still resolves against the original context. It has no size, first or
-    /// last of its own, and renders as "Liquid::SelfDrop".
-    pub const SelfDrop = struct {
-        context: *const anyopaque,
-        lookupFn: *const fn (context: *const anyopaque, key: []const u8) ?Value,
+    /// A host object seen by templates, like a Ruby Liquid drop: properties
+    /// are looked up when a template asks for them (`{{ product.price }}`),
+    /// instead of being converted up front. Make one with `Drop.of(&thing)`
+    /// or fill in a `VTable`. The pointer must stay valid while rendering.
+    pub const Drop = struct {
+        ptr: *const anyopaque,
+        vtable: *const VTable,
 
-        /// The variable `key` in the drop's context (borrowed), or nil.
-        pub fn get(self: SelfDrop, key: []const u8) Value {
-            return self.lookupFn(self.context, key) orelse .nil;
+        /// Errors a drop's callbacks may return; any error fails the render
+        /// (or is written inline), with its name as the message unless
+        /// `liquid.errorMessage` knows it.
+        pub const Error = anyerror;
+
+        pub const VTable = struct {
+            /// `drop.name` and `drop['name']`. Return null for a missing
+            /// property (nil). The result is the caller's: allocate it with
+            /// `allocator` (the render arena) or return static data.
+            get: *const fn (ptr: *const anyopaque, allocator: Allocator, key: []const u8) Error!?Value,
+            /// The drop's output and string form (`{{ drop }}`, string
+            /// filters). Without it, a drop renders as nothing.
+            write: ?*const fn (ptr: *const anyopaque, w: *std.Io.Writer) std.Io.Writer.Error!void = null,
+            /// The value conditions, `case` and comparisons use (Ruby's
+            /// `to_liquid_value`), e.g. a number or bool. Without it, the drop
+            /// itself: truthy, and equal only to itself.
+            value: ?*const fn (ptr: *const anyopaque, allocator: Allocator) Error!Value = null,
+            /// The drop's items, for `for` loops and array filters, and its
+            /// `size`, `first` and `last` (unless `get` returns them). Without
+            /// it, the drop is a single item.
+            items: ?*const fn (ptr: *const anyopaque, allocator: Allocator) Error![]const Value = null,
+        };
+
+        /// A drop for a pointer to a struct with these methods (only
+        /// `liquidGet` is required):
+        ///
+        ///     pub fn liquidGet(self: *const T, allocator: Allocator, key: []const u8) !?Value
+        ///     pub fn liquidWrite(self: *const T, w: *std.Io.Writer) std.Io.Writer.Error!void
+        ///     pub fn liquidValue(self: *const T, allocator: Allocator) !Value
+        ///     pub fn liquidItems(self: *const T, allocator: Allocator) ![]const Value
+        pub fn of(ptr: anytype) Drop {
+            const P = @TypeOf(ptr);
+            const T = @typeInfo(P).pointer.child;
+            const gen = struct {
+                fn cast(p: *const anyopaque) *const T {
+                    return @ptrCast(@alignCast(p));
+                }
+                fn get(p: *const anyopaque, allocator: Allocator, key: []const u8) Error!?Value {
+                    return cast(p).liquidGet(allocator, key);
+                }
+                fn write(p: *const anyopaque, w: *std.Io.Writer) std.Io.Writer.Error!void {
+                    return cast(p).liquidWrite(w);
+                }
+                fn value(p: *const anyopaque, allocator: Allocator) Error!Value {
+                    return cast(p).liquidValue(allocator);
+                }
+                fn itemsOf(p: *const anyopaque, allocator: Allocator) Error![]const Value {
+                    return cast(p).liquidItems(allocator);
+                }
+                const vtable: VTable = .{
+                    .get = get,
+                    .write = if (@hasDecl(T, "liquidWrite")) write else null,
+                    .value = if (@hasDecl(T, "liquidValue")) value else null,
+                    .items = if (@hasDecl(T, "liquidItems")) itemsOf else null,
+                };
+            };
+            return .{ .ptr = ptr, .vtable = &gen.vtable };
         }
 
-        pub const name = "Liquid::SelfDrop";
+        /// `drop.key`: the property, or for `size`/`first`/`last` the drop's
+        /// items when `get` has none. Null means nil.
+        pub fn property(self: Drop, allocator: Allocator, key: []const u8) Error!?Value {
+            if (try self.vtable.get(self.ptr, allocator, key)) |v| return v;
+            if (self.vtable.items) |itemsFn| {
+                const list = try itemsFn(self.ptr, allocator);
+                if (std.mem.eql(u8, key, "size")) return .{ .integer = @intCast(list.len) };
+                if (std.mem.eql(u8, key, "first") and list.len > 0) return list[0];
+                if (std.mem.eql(u8, key, "last") and list.len > 0) return list[list.len - 1];
+            }
+            return null;
+        }
+
+        /// The value for conditions (see `VTable.value`).
+        pub fn conditionValue(self: Drop, allocator: Allocator) Error!Value {
+            if (self.vtable.value) |valueFn| return valueFn(self.ptr, allocator);
+            return .{ .drop = self };
+        }
+
+        /// The drop's items, or null if it isn't a collection.
+        pub fn items(self: Drop, allocator: Allocator) Error!?[]const Value {
+            if (self.vtable.items) |itemsFn| return try itemsFn(self.ptr, allocator);
+            return null;
+        }
     };
 
     /// Convert value to boolean following Liquid truthiness rules:
@@ -93,7 +170,7 @@ pub const Value = union(enum) {
             .float => |f| try writeFloat(w, f),
             .string => |s| try w.writeAll(s),
             .array, .object => try self.writeInspect(w),
-            .self_drop => try w.writeAll(SelfDrop.name),
+            .drop => |d| if (d.vtable.write) |writeFn| try writeFn(d.ptr, w),
         }
     }
 
@@ -157,7 +234,7 @@ pub const Value = union(enum) {
             .string => |s| std.mem.trim(u8, s, " \t\n\r\x0b\x0c").len == 0,
             .array => |arr| arr.len == 0,
             .object => |obj| obj.count() == 0,
-            .self_drop => false,
+            .drop => false,
         };
     }
 
@@ -205,8 +282,8 @@ pub const Value = union(enum) {
             .bool => |a| a == other.bool,
             .integer, .float => unreachable,
             .string => |a| std.mem.eql(u8, a, other.string),
-            // Equal when they view the same context.
-            .self_drop => |a| a.context == other.self_drop.context,
+            // The same host object.
+            .drop => |a| a.ptr == other.drop.ptr and a.vtable == other.drop.vtable,
             .array => |a| blk: {
                 const b = other.array;
                 if (a.len != b.len) break :blk false;
@@ -259,7 +336,7 @@ pub const Value = union(enum) {
     /// Clone a value using the provided allocator
     pub fn clone(self: Value, allocator: Allocator) !Value {
         return switch (self) {
-            .nil, .bool, .integer, .float, .self_drop => self,
+            .nil, .bool, .integer, .float, .drop => self,
             .string => |s| .{ .string = try allocator.dupe(u8, s) },
             .array => |arr| blk: {
                 var new_arr = try allocator.alloc(Value, arr.len);

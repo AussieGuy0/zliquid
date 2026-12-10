@@ -130,6 +130,44 @@ pub fn main() !void {
 }
 ```
 
+## Drops
+
+A drop is a host object that templates read from on demand, like Ruby
+Liquid's drops: instead of converting everything to `liquid.Value` before
+rendering, properties are computed only when a template asks for them.
+Give a pointer to a struct with a `liquidGet` method to `liquid.Drop.of`:
+
+```zig
+const Product = struct {
+    db: *Db,
+    id: u64,
+
+    // `product.key` and `product['key']`. Return null for a missing property.
+    // Allocate results with `allocator` (freed after rendering).
+    pub fn liquidGet(self: *const Product, allocator: std.mem.Allocator, key: []const u8) !?liquid.Value {
+        if (std.mem.eql(u8, key, "title")) return .{ .string = try self.db.title(allocator, self.id) };
+        return null;
+    }
+};
+
+const product: Product = .{ .db = &db, .id = 42 };
+const output = try tmpl.render(allocator, .{ .product = liquid.Drop.of(&product) });
+```
+
+Optional methods add more behaviour:
+
+| Method | Used for |
+| --- | --- |
+| `liquidWrite(self, w: *std.Io.Writer)` | `{{ product }}` and string filters (otherwise nothing is output) |
+| `liquidValue(self, allocator) !Value` | conditions, `case` and comparisons, like Ruby's `to_liquid_value` (otherwise the drop is truthy and equal only to itself) |
+| `liquidItems(self, allocator) ![]const Value` | `for` loops, array filters, `contains`, `drop[0]`, and `size`/`first`/`last` |
+
+Errors returned from these methods fail the render (or are written inline
+with `inline_errors`). Drops can be assigned, passed to `render`, and
+returned from other drops' properties. For full control, fill in a
+`liquid.Drop{ .ptr = ..., .vtable = ... }` yourself. The object must stay
+valid while rendering. Liquid's `self` is a drop too.
+
 ## Partials (`include` and `render`)
 
 `{% include %}` and `{% render %}` load partial templates through the
