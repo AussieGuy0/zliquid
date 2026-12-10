@@ -5,6 +5,7 @@ const Token = @import("token.zig").Token;
 const TokenType = @import("token.zig").TokenType;
 const Lexer = @import("lexer.zig").Lexer;
 const LexerToken = @import("lexer.zig").LexerToken;
+const parser_mod = @import("parser.zig");
 const Parser = @import("parser.zig").Parser;
 const Expression = @import("ast.zig").Expression;
 const Filter = @import("ast.zig").Filter;
@@ -40,6 +41,8 @@ const ParserError = @import("parser.zig").ParserError;
 
 pub const TemplateError = error{
     ParseError,
+    /// A syntax error described by `Template.parse_error` (see `strict`).
+    SyntaxError,
     RenderError,
     OutOfMemory,
 };
@@ -253,6 +256,16 @@ pub const Template = struct {
     /// by 0") and keep rendering, as Ruby Liquid's `render` does, instead of
     /// failing the render.
     inline_errors: bool = false,
+    /// Parse like Ruby Liquid's strict2 mode: unknown tags, unclosed blocks,
+    /// leftover tokens (`{{ a b }}`) and bare `['name']` lookups are syntax
+    /// errors instead of being ignored or tolerated.
+    strict: bool = false,
+    /// After `parse` fails with error.SyntaxError: Ruby Liquid's message, such
+    /// as "Liquid syntax error (line 3): Expected id but found end_of_string
+    /// in \"{{ foo | }}\"". Owned by the template.
+    parse_error: ?[]const u8 = null,
+    /// The line of the token being parsed, for error messages.
+    parse_line: usize = 1,
 
     pub fn init(allocator: Allocator) Template {
         return .{
@@ -274,12 +287,23 @@ pub const Template = struct {
         self.parse_arena.deinit();
     }
 
-    /// Parse a template string
+    /// Parse a template string. Syntax errors return error.SyntaxError with
+    /// the message in `parse_error`.
     pub fn parse(self: *Template, source: []const u8) !void {
         const arena = self.parse_arena.allocator();
+        self.parse_error = null;
+        self.parse_line = 1;
+
+        const saved_state = parser_mod.state;
+        defer parser_mod.state = saved_state;
+        parser_mod.state = .{ .strict = self.strict };
 
         // Tokenize the source
-        var tokenizer = try Tokenizer.init(arena, source);
+        var tokenizer = Tokenizer.init(arena, source) catch |err| switch (err) {
+            error.UnterminatedVariable => return self.syntaxError(null, "Variable '{{{{' was not properly terminated with regexp: /\\}}\\}}/", .{}),
+            error.UnterminatedTag => return self.syntaxError(null, "Tag '{{%' was not properly terminated with regexp: /\\%\\}}/", .{}),
+            else => return err,
+        };
         defer tokenizer.deinit();
 
         const tokens = tokenizer.getTokens();
@@ -289,6 +313,52 @@ pub const Template = struct {
         const nodes = try self.parseNodesUntil(arena, tokens, &index, null);
 
         self.nodes = nodes;
+    }
+
+    /// Record a syntax error message ("Liquid syntax error (line N): ...",
+    /// followed by `in "<markup>"` when given) and return error.SyntaxError.
+    fn syntaxError(self: *Template, markup: ?[]const u8, comptime fmt: []const u8, args: anytype) ParseError {
+        const arena = self.parse_arena.allocator();
+        const msg = try std.fmt.allocPrint(arena, fmt, args);
+        self.parse_error = if (markup) |m|
+            try std.fmt.allocPrint(arena, "Liquid syntax error (line {d}): {s} in \"{s}\"", .{ self.parse_line, msg, m })
+        else
+            try std.fmt.allocPrint(arena, "Liquid syntax error (line {d}): {s}", .{ self.parse_line, msg });
+        return TemplateError.SyntaxError;
+    }
+
+    /// Turn an error from parsing a tag or variable into a syntax error
+    /// with Ruby Liquid's message.
+    fn wrapParseError(self: *Template, err: ParseError, token: Token) ParseError {
+        switch (err) {
+            error.SyntaxError, error.OutOfMemory => return err,
+            else => {},
+        }
+        const arena = self.parse_arena.allocator();
+        const trimmed = std.mem.trim(u8, token.content, " \t\r\n");
+        const tag_name = if (token.type == .variable_start) "" else try self.getTagName(arena, trimmed);
+        // The expression part, and how Ruby Liquid shows it in the message.
+        const expression = std.mem.trim(u8, trimmed[tag_name.len..], " \t\r\n");
+        const markup = if (token.type == .variable_start)
+            try std.fmt.allocPrint(arena, "{{{{{s}}}}}", .{token.content})
+        else
+            expression;
+        switch (err) {
+            error.UnexpectedCharacter, error.UnterminatedString => {
+                const c = Lexer.errorChar(expression, arena) orelse '?';
+                return self.syntaxError(markup, "Unexpected character {c}", .{c});
+            },
+            else => {},
+        }
+        if (parser_mod.state.message) |msg| {
+            parser_mod.state.message = null;
+            return self.syntaxError(markup, "{s}", .{msg});
+        }
+        if (std.mem.eql(u8, tag_name, "assign")) {
+            return self.syntaxError(markup, "Syntax Error in 'assign' - Valid syntax: assign [var] = [source]", .{});
+        }
+        if (tag_name.len > 0) return self.syntaxError(markup, "Syntax Error in '{s}'", .{tag_name});
+        return self.syntaxError(markup, "{s}", .{errorMessage(err)});
     }
 
     /// Parse nodes until we hit a stop tag (or EOF)
@@ -331,7 +401,9 @@ pub const Template = struct {
                     index.* += 1;
                 },
                 .variable_start => {
-                    var variable = try self.parseVariable(arena, token.content);
+                    self.parse_line = token.line;
+                    parser_mod.state.message = null;
+                    var variable = self.parseVariable(arena, token.content) catch |err| return self.wrapParseError(err, token);
                     variable.line = @intCast(token.line);
                     try nodes.append(arena, Node{ .variable = variable });
 
@@ -353,7 +425,10 @@ pub const Template = struct {
                     }
 
                     // Parse the tag (might be a block tag)
-                    if (try self.parseTag(arena, tokens, index)) |parsed| {
+                    self.parse_line = token.line;
+                    parser_mod.state.message = null;
+                    const parsed_tag = self.parseTag(arena, tokens, index) catch |err| return self.wrapParseError(err, token);
+                    if (parsed_tag) |parsed| {
                         var node = parsed;
                         setLine(&node, @intCast(token.line));
                         try nodes.append(arena, node);
@@ -363,6 +438,16 @@ pub const Template = struct {
                     index.* += 1;
                 },
                 .eof => break,
+            }
+        }
+        // A block's end tag is missing.
+        if (self.strict) {
+            if (stop_tags) |stops| {
+                for (stops) |stop| {
+                    if (std.mem.startsWith(u8, stop, "end")) {
+                        return self.syntaxError(null, "'{s}' tag was never closed", .{stop[3..]});
+                    }
+                }
             }
         }
 
@@ -383,6 +468,7 @@ pub const Template = struct {
         var parser = Parser.init(arena, tokens);
         const expression = try parser.parseExpression();
         const filters = try parser.parseFilters();
+        try parser.expectEnd();
 
         return Variable{
             .expression = expression,
@@ -476,7 +562,20 @@ pub const Template = struct {
             return Node{ .ifchanged = body };
         }
 
-        // Unknown tag - skip it
+        // `{% # comment %}` (also `{%#comment%}`).
+        if (trimmed.len > 0 and trimmed[0] == '#') {
+            index.* += 1;
+            return null;
+        }
+
+        // Unknown tag: skipped, or an error in strict mode.
+        if (self.strict) {
+            const outer = [_][]const u8{ "else", "elsif", "when" };
+            for (outer) |o| {
+                if (std.mem.eql(u8, tag_name, o)) return self.syntaxError(null, "Unexpected outer '{s}' tag", .{tag_name});
+            }
+            return self.syntaxError(null, "Unknown tag '{s}'", .{tag_name});
+        }
         index.* += 1;
         return null;
     }
@@ -750,6 +849,7 @@ pub const Template = struct {
         var partial = Partial{ .kind = kind, .name = try parser.parseExpression() };
         // `render` takes only a quoted template name.
         if (kind == .render and !(partial.name == .literal and partial.name.literal == .string)) {
+            parser_mod.state.message = try std.fmt.allocPrint(arena, "Expected string but found {s}", .{parser_mod.tokenTypeName(lexed[0].type)});
             return TemplateError.ParseError;
         }
 
@@ -1084,6 +1184,7 @@ pub const Template = struct {
     /// `{% doc %}...{% enddoc %}` (the tokenizer has already skipped the body).
     fn parseCommentBlock(self: *Template, tokens: []const Token, index: *usize, end_tag: []const u8) ParseError!?Node {
         index.* += 1; // Consume the opening tag
+        var depth: usize = 1;
 
         // Skip all content until endcomment
         while (index.* < tokens.len) {
@@ -1091,9 +1192,14 @@ pub const Template = struct {
 
             if (token.type == .tag_start) {
                 const tag_name = try self.getTagName(self.parse_arena.allocator(), token.content);
+                // Nested blocks (only left in the body inside `{% liquid %}`).
+                if (std.mem.eql(u8, tag_name, end_tag[3..])) depth += 1;
                 if (std.mem.eql(u8, tag_name, end_tag)) {
-                    index.* += 1; // Consume the end tag
-                    break;
+                    depth -= 1;
+                    if (depth == 0) {
+                        index.* += 1; // Consume the end tag
+                        break;
+                    }
                 }
             }
             index.* += 1;
@@ -1119,7 +1225,9 @@ pub const Template = struct {
         }
 
         var parser = Parser.init(arena, tokens);
-        return try parser.parseCondition();
+        const condition = try parser.parseCondition();
+        try parser.expectEnd();
+        return condition;
     }
 
     /// Render the template with a context
@@ -1149,7 +1257,7 @@ pub const Template = struct {
         if (self.inline_errors) ctx.inline_errors = true;
 
         // Partials loaded by include/render are parsed once per render.
-        var cache = PartialCache{ .allocator = self.allocator, .file_system = self.file_system };
+        var cache = PartialCache{ .allocator = self.allocator, .file_system = self.file_system, .strict = self.strict };
         const owns_cache = ctx.partials == null;
         if (owns_cache) ctx.partials = &cache;
         defer if (owns_cache) {
@@ -1168,6 +1276,8 @@ pub const Template = struct {
     const PartialCache = struct {
         allocator: Allocator,
         file_system: ?FileSystem,
+        /// Parse partials in strict mode.
+        strict: bool = false,
         entries: std.StringHashMapUnmanaged(Entry) = .empty,
         /// How many partials are being rendered inside each other.
         depth: usize = 0,
@@ -1207,8 +1317,12 @@ pub const Template = struct {
             const template = try self.allocator.create(Template);
             errdefer self.allocator.destroy(template);
             template.* = Template.init(self.allocator);
+            template.strict = self.strict;
             errdefer template.deinit();
-            try template.parse(source);
+            template.parse(source) catch |err| {
+                if (template.parse_error) |message| try ctx.setErrorDetail("{s}", .{message});
+                return err;
+            };
 
             const key = try self.allocator.dupe(u8, name);
             errdefer self.allocator.free(key);
@@ -2354,9 +2468,41 @@ test "Template - include and render errors" {
 
     var tmpl = Template.init(testing.allocator);
     defer tmpl.deinit();
-    try testing.expectError(TemplateError.ParseError, tmpl.parse("{% render name %}"));
+    try testing.expectError(TemplateError.SyntaxError, tmpl.parse("{% render name %}"));
+    try testing.expectEqualStrings("Liquid syntax error (line 1): Expected string but found id in \"name\"", tmpl.parse_error.?);
     try tmpl.parse("{% include 'x' %}");
     try testing.expectError(error.IncludesNotAllowed, tmpl.render(testing.allocator, .{}));
+}
+
+fn expectSyntaxError(strict: bool, expected: []const u8, source: []const u8) !void {
+    var tmpl = Template.init(testing.allocator);
+    defer tmpl.deinit();
+    tmpl.strict = strict;
+    try testing.expectError(error.SyntaxError, tmpl.parse(source));
+    try testing.expectEqualStrings(expected, tmpl.parse_error.?);
+}
+
+test "syntax errors" {
+    // In any mode.
+    try expectSyntaxError(false, "Liquid syntax error (line 1): Unexpected character ; in \"{{ foo; exit }}\"", "{{ foo; exit }}");
+    try expectSyntaxError(false, "Liquid syntax error (line 2): Unexpected character ' in \"{{ 'oops }}\"", "l1\n{{ 'oops }}");
+    try expectSyntaxError(false, "Liquid syntax error (line 3): Expected id but found end_of_string in \"{{ foo | }}\"", "a\nb\n{{ foo | }}");
+    try expectSyntaxError(false, "Liquid syntax error (line 1): Expected dotdot but found pipe in \"foo = ('X' | downcase)\"", "{% assign foo = ('X' | downcase) %}");
+    try expectSyntaxError(false, "Liquid syntax error (line 1): [:dash, \"-\"] is not a valid expression in \"{{ - 'x' - }}\"", "{{ - 'x' - }}");
+    try expectSyntaxError(false, "Liquid syntax error (line 1): Variable '{{' was not properly terminated with regexp: /\\}\\}/", "{{ x");
+    try expectSyntaxError(false, "Liquid syntax error (line 1): Syntax Error in 'assign' - Valid syntax: assign [var] = [source] in \"x\"", "{% assign x %}");
+}
+
+test "strict mode" {
+    try expectSyntaxError(true, "Liquid syntax error (line 1): Unknown tag 'nope'", "{% nope %}");
+    try expectSyntaxError(true, "Liquid syntax error (line 1): Unexpected outer 'else' tag", "{% else %}");
+    try expectSyntaxError(true, "Liquid syntax error (line 1): 'if' tag was never closed", "{% if true %}x");
+    try expectSyntaxError(true, "Liquid syntax error (line 1): Expected end_of_string but found open_round in \"{{ foo.send('exit') }}\"", "{{ foo.send('exit') }}");
+    try expectSyntaxError(true, "Liquid syntax error (line 1): Expected end_of_string but found id in \"a b\"", "{% if a b %}{% endif %}");
+    try expectSyntaxError(true, "Liquid syntax error (line 1): Bare bracket access is not allowed. Use self['...'] instead in \"item in ['c']\"", "{% for item in ['c'] %}{% endfor %}");
+
+    // Lax mode tolerates all of these; a bare `['x']` looks up the variable `x`.
+    try expectRender("|ab|shoes", "{% nope %}{% else %}{{ foo.send('exit') }}|{% if true %}a{% endif %}{{ 'b' 'c' }}|{% assign p = 'shoes' %}{{ ['p'] }}");
 }
 
 fn expectRenderInline(expected: []const u8, source: []const u8) !void {

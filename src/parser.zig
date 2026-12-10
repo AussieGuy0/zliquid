@@ -21,6 +21,26 @@ pub const ParserError = error{
 };
 
 /// Recursive descent parser for Liquid expressions
+/// Settings and error details for the template parse in progress on this
+/// thread (set by `Template.parse`).
+pub const ParseState = struct {
+    /// Reject what Ruby Liquid's strict2 mode rejects (e.g. bare `['x']`).
+    strict: bool = false,
+    /// A Ruby-style description of the last parse error ("Expected id but
+    /// found end_of_string"), allocated by the failing parser.
+    message: ?[]const u8 = null,
+};
+
+pub threadlocal var state: ParseState = .{};
+
+/// Ruby Liquid's name for a token type, for error messages.
+pub fn tokenTypeName(t: LexerTokenType) []const u8 {
+    return switch (t) {
+        .identifier => "id",
+        else => @tagName(t),
+    };
+}
+
 pub const Parser = struct {
     tokens: []const LexerToken,
     pos: usize,
@@ -36,7 +56,8 @@ pub const Parser = struct {
 
     /// Parse an expression
     pub fn parseExpression(self: *Parser) ParserError!Expression {
-        if (self.pos >= self.tokens.len) {
+        if (self.pos >= self.tokens.len or self.tokens[self.pos].type == .end_of_string) {
+            state.message = "Expected expression but found end_of_string";
             return ParserError.UnexpectedEndOfString;
         }
 
@@ -46,6 +67,8 @@ pub const Parser = struct {
             // Variable: user or user.name or user[0]
             // OR boolean/nil literals: true, false, nil
             .identifier => {
+                // A keyword followed by `.` or `[` is a variable (`nil.foo`).
+                if (self.lookAhead(.dot, 1) or self.lookAhead(.open_square, 1)) return try self.parseVariable();
                 // Check for boolean and nil keywords
                 if (std.mem.eql(u8, token.value, "true")) {
                     self.pos += 1;
@@ -83,13 +106,41 @@ pub const Parser = struct {
             .open_round => {
                 return try self.parseRange();
             },
+            .open_square => return try self.parseBareBracket(),
             else => {
+                state.message = std.fmt.allocPrint(self.allocator, "[:{s}, \"{s}\"] is not a valid expression", .{ tokenTypeName(token.type), token.value }) catch null;
                 return ParserError.InvalidExpression;
             },
         }
     }
 
     /// Parse a variable with property access: user.name[0]
+    /// Record "Expected <what> but found <next token>" and fail.
+    pub fn fail(self: *Parser, expected: []const u8) ParserError {
+        const found: LexerTokenType = if (self.pos < self.tokens.len) self.tokens[self.pos].type else .end_of_string;
+        state.message = std.fmt.allocPrint(self.allocator, "Expected {s} but found {s}", .{ expected, tokenTypeName(found) }) catch null;
+        return ParserError.UnexpectedToken;
+    }
+
+    /// Fail unless every token has been used (strict mode only).
+    pub fn expectEnd(self: *Parser) ParserError!void {
+        if (!state.strict) return;
+        if (self.pos < self.tokens.len and self.tokens[self.pos].type != .end_of_string) {
+            return self.fail("end_of_string");
+        }
+    }
+
+    /// `['name']`: a variable named by an expression, the same as
+    /// `self['name']`. Strict mode rejects it, as Ruby Liquid's strict2 does.
+    fn parseBareBracket(self: *Parser) ParserError!Expression {
+        if (state.strict) {
+            state.message = "Bare bracket access is not allowed. Use self['...'] instead";
+            return ParserError.InvalidExpression;
+        }
+        const lookups = try self.parseVariableLookups();
+        return Expression{ .variable = .{ .name = try self.allocator.dupe(u8, "self"), .lookups = lookups } };
+    }
+
     fn parseVariable(self: *Parser) ParserError!Expression {
         const name_token = self.tokens[self.pos];
         self.pos += 1;
@@ -116,7 +167,7 @@ pub const Parser = struct {
                 // Property access: .name
                 self.pos += 1;
                 if (self.pos >= self.tokens.len or self.tokens[self.pos].type != .identifier) {
-                    return ParserError.UnexpectedToken;
+                    return self.fail("id");
                 }
                 const prop_name = try self.allocator.dupe(u8, self.tokens[self.pos].value);
                 self.pos += 1;
@@ -128,7 +179,7 @@ pub const Parser = struct {
                 expr.* = try self.parseExpression();
 
                 if (self.pos >= self.tokens.len or self.tokens[self.pos].type != .close_square) {
-                    return ParserError.UnexpectedToken;
+                    return self.fail("close_square");
                 }
                 self.pos += 1;
                 try lookups.append(self.allocator, Lookup{ .index = expr });
@@ -151,7 +202,7 @@ pub const Parser = struct {
 
         // Consume ..
         if (self.pos >= self.tokens.len or self.tokens[self.pos].type != .dotdot) {
-            return ParserError.UnexpectedToken;
+            return self.fail("dotdot");
         }
         self.pos += 1;
 
@@ -161,7 +212,7 @@ pub const Parser = struct {
 
         // Consume )
         if (self.pos >= self.tokens.len or self.tokens[self.pos].type != .close_round) {
-            return ParserError.UnexpectedToken;
+            return self.fail("close_round");
         }
         self.pos += 1;
 
@@ -219,7 +270,7 @@ pub const Parser = struct {
 
             // Filter name
             if (self.pos >= self.tokens.len or self.tokens[self.pos].type != .identifier) {
-                return ParserError.UnexpectedToken;
+                return self.fail("id");
             }
             const filter_name = try self.allocator.dupe(u8, self.tokens[self.pos].value);
             self.pos += 1;

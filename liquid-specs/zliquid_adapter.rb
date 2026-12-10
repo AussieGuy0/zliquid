@@ -62,6 +62,26 @@ LiquidSpec.compile do |ctx, source, parse_options|
   end
   # Store source in context for render step
   ctx[:template_source] = source
+  ctx[:strict] = [:strict, :strict2].include?(parse_options[:error_mode]&.to_sym)
+
+  # Report syntax errors at compile time, as Liquid::SyntaxError (the class
+  # liquid-spec expects), by parsing without rendering.
+  template_file = Tempfile.new(["liquid_template", ".liquid"])
+  template_file.write(source)
+  template_file.close
+  args = [ctx[:zliquid_bin], "render", "--template", template_file.path, "--check"]
+  args << "--strict" if ctx[:strict]
+  _stdout, stderr, status = Open3.capture3(*args)
+  template_file.unlink
+  unless status.success?
+    message = stderr.force_encoding(Encoding::UTF_8).strip
+    if (m = message.match(/\ALiquid syntax error(?: \(line (\d+)\))?: (.*)\z/m))
+      error = Liquid::SyntaxError.new(m[2])
+      error.line_number = m[1].to_i if m[1]
+      raise error
+    end
+    raise Liquid::SyntaxError, message
+  end
 end
 
 # Convert a value to JSON-safe form, handling Drops and other Ruby objects
@@ -151,6 +171,7 @@ LiquidSpec.render do |ctx, assigns, render_options|
       "--now", Time.now.to_i.to_s,
     ]
     args += ["--partials-json", partials_file.path] if partials_file
+    args << "--strict" if ctx[:strict]
     # Errors are rendered into the output unless the spec expects them raised.
     args << "--inline-errors" unless render_options[:strict_errors]
     stdout, stderr, status = Open3.capture3(*args)

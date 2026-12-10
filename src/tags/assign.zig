@@ -66,6 +66,7 @@ pub const Assign = struct {
 
         const expression = try parser.parseExpression();
         const filters = try parser.parseFilters();
+        try parser.expectEnd();
 
         return Assign{
             .variable_name = try allocator.dupe(u8, var_name),

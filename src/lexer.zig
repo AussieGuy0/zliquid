@@ -68,6 +68,19 @@ pub const Lexer = struct {
         return try tokens.toOwnedSlice(allocator);
     }
 
+    /// The character that `tokenize` fails on (for "Unexpected character"
+    /// messages), or null if `source` lexes.
+    pub fn errorChar(source: []const u8, allocator: Allocator) ?u8 {
+        var lexer = init(source);
+        while (lexer.pos < lexer.source.len) {
+            lexer.skipWhitespace();
+            if (lexer.pos >= lexer.source.len) break;
+            const start = lexer.pos;
+            _ = lexer.nextToken(allocator) catch return source[start];
+        }
+        return null;
+    }
+
     fn nextToken(self: *Lexer, allocator: Allocator) !LexerToken {
         const ch = self.peek();
 

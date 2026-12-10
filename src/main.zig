@@ -57,6 +57,8 @@ fn printUsage(io: Io) !void {
         \\  --context-stdin     Read JSON context from stdin after template
         \\  --now <seconds>     Current time (Unix seconds) for 'now' in date filters
         \\  --inline-errors     Write render errors into the output and keep rendering
+        \\  --strict            Parse like Ruby Liquid's strict2 mode (more syntax errors)
+        \\  --check             Only parse the template and report syntax errors
         \\  --partials <dir>    Load include/render partials from <dir>/<name>.liquid
         \\  --partials-json <file>
         \\                      Load partials from a JSON object of name -> source
@@ -74,6 +76,8 @@ fn renderCommand(allocator: std.mem.Allocator, io: Io, args: []const []const u8)
     var now: i64 = @intCast(@divFloor(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
     var partials: Partials = .none;
     var inline_errors = false;
+    var strict = false;
+    var check = false;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -89,6 +93,10 @@ fn renderCommand(allocator: std.mem.Allocator, io: Io, args: []const []const u8)
             context_from_stdin = true;
         } else if (std.mem.eql(u8, args[i], "--inline-errors")) {
             inline_errors = true;
+        } else if (std.mem.eql(u8, args[i], "--strict")) {
+            strict = true;
+        } else if (std.mem.eql(u8, args[i], "--check")) {
+            check = true;
         } else if (std.mem.eql(u8, args[i], "--partials") and i + 1 < args.len) {
             partials = .{ .dir = args[i + 1] };
             i += 1;
@@ -116,7 +124,7 @@ fn renderCommand(allocator: std.mem.Allocator, io: Io, args: []const []const u8)
         if (context_from_stdin) {
             if (std.mem.indexOf(u8, template_source, "\n\n")) |idx| {
                 defer allocator.free(template_source);
-                try doRender(allocator, io, .{ .now = now, .partials = partials, .inline_errors = inline_errors }, template_source[0..idx], template_source[idx + 2 ..]);
+                try doRender(allocator, io, .{ .now = now, .partials = partials, .inline_errors = inline_errors, .strict = strict, .check = check }, template_source[0..idx], template_source[idx + 2 ..]);
                 return;
             }
         }
@@ -143,7 +151,7 @@ fn renderCommand(allocator: std.mem.Allocator, io: Io, args: []const []const u8)
     }
     defer if (json_owned) allocator.free(json_source);
 
-    try doRender(allocator, io, .{ .now = now, .partials = partials, .inline_errors = inline_errors }, template_source, json_source);
+    try doRender(allocator, io, .{ .now = now, .partials = partials, .inline_errors = inline_errors, .strict = strict, .check = check }, template_source, json_source);
 }
 
 /// Where partials come from (`--partials` / `--partials-json`).
@@ -158,6 +166,9 @@ const Options = struct {
     now: i64,
     partials: Partials,
     inline_errors: bool,
+    strict: bool,
+    /// Only parse the template (reporting syntax errors), don't render it.
+    check: bool,
 };
 
 fn doRender(allocator: std.mem.Allocator, io: Io, options: Options, template_source: []const u8, json_source: []const u8) !void {
@@ -165,6 +176,7 @@ fn doRender(allocator: std.mem.Allocator, io: Io, options: Options, template_sou
     var tmpl = Template.init(allocator);
     defer tmpl.deinit();
     tmpl.inline_errors = options.inline_errors;
+    tmpl.strict = options.strict;
 
     var dir_fs: liquid.DirFileSystem = undefined;
     var map_fs = liquid.MapFileSystem.init(allocator);
@@ -182,9 +194,14 @@ fn doRender(allocator: std.mem.Allocator, io: Io, options: Options, template_sou
     }
 
     tmpl.parse(template_source) catch |err| {
-        std.debug.print("Parse error: {any}\n", .{err});
-        return err;
+        if (tmpl.parse_error) |message| {
+            std.debug.print("{s}\n", .{message});
+        } else {
+            std.debug.print("Liquid syntax error: {s}\n", .{liquid.errorMessage(err)});
+        }
+        std.process.exit(1);
     };
+    if (options.check) return;
 
     // Parse JSON and build context
     var render_arena = std.heap.ArenaAllocator.init(allocator);

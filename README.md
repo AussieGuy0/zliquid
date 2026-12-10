@@ -177,3 +177,19 @@ By default a render error (such as `divided_by: 0`) fails the render, and
 to render errors the way Ruby Liquid's `render` does: each failing tag or
 output is replaced by `Liquid error (line 1): divided by 0`, naming the
 partial when the error is inside one, and rendering continues.
+
+### Syntax errors and strict mode
+
+`tmpl.parse` returns `error.SyntaxError` for invalid templates, with Ruby
+Liquid's message in `tmpl.parse_error`:
+
+```
+Liquid syntax error (line 3): Expected id but found end_of_string in "{{ foo | }}"
+```
+
+By default parsing is lenient where Ruby Liquid's lax mode is: unknown tags
+are skipped, leftover tokens (`{{ a b }}`) are ignored, and `['name']`
+looks up the variable `name`. Set `tmpl.strict = true` (or pass `--strict`)
+to parse like Ruby Liquid's strict2 mode, where those are syntax errors, as
+are unclosed blocks (`'if' tag was never closed`). Partials are parsed in
+the same mode. `--check` parses a template without rendering it.
