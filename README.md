@@ -84,6 +84,18 @@ try tmpl.parse("{% for i in (1..3) %}{{ i }}{% endfor %}");
 try tmpl.parse("{% assign greeting = \"Hello\" %}{{ greeting }}");
 ```
 
+## Errors
+
+`parse` fails with `error.SyntaxError` on a syntax error, leaving Ruby
+Liquid's message in `tmpl.parse_error` ("Liquid syntax error (line 3): ..."),
+the message alone in `tmpl.parse_error_message`, and where it is in
+`tmpl.parse_error_position` (`.line` and `.column`, from 1).
+
+When `renderWithContext` fails, `ctx.takeErrorDetail()` gives the message,
+`ctx.error_line` and `ctx.error_column` where it happened (0 when not known),
+and `ctx.error_template` the partial it was in (null for the template
+itself).
+
 ## Custom Filters
 
 You can register custom filters to extend zliquid with your own functionality.
@@ -175,7 +187,8 @@ const Product = struct {
     id: u64,
 
     // `product.key` and `product['key']`. Return null for a missing property.
-    // Allocate results with `allocator` (freed after rendering).
+    // The result is zliquid's, which may free it: allocate it with
+    // `allocator` (freed after rendering), never return borrowed data.
     pub fn liquidGet(self: *const Product, allocator: std.mem.Allocator, key: []const u8) !?liquid.Value {
         if (std.mem.eql(u8, key, "title")) return .{ .string = try self.db.title(allocator, self.id) };
         return null;

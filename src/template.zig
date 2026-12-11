@@ -113,6 +113,8 @@ pub const Variable = struct {
     filters: []Filter,
     /// Source line, for error messages.
     line: u32 = 0,
+    /// Source column (1-based; 0 when not known).
+    column: u32 = 0,
 
     pub fn deinit(self: Variable, allocator: Allocator) void {
         self.expression.deinit(allocator);
@@ -250,6 +252,9 @@ pub const CustomTagNode = struct {
     markup: []const u8,
     /// The block's nodes, for block tags.
     body: ?[]Node = null,
+    /// Source position, for error messages (0 when not known).
+    line: u32 = 0,
+    column: u32 = 0,
 };
 
 /// The Liquid-style message for an error returned by `render`/`renderWithContext`,
@@ -299,8 +304,16 @@ pub const Template = struct {
     /// as "Liquid syntax error (line 3): Expected id but found end_of_string
     /// in \"{{ foo | }}\"". Owned by the template.
     parse_error: ?[]const u8 = null,
+    /// After a syntax error: the message alone, without the "Liquid syntax
+    /// error (line N): " prefix, and where in the source the error is.
+    parse_error_message: ?[]const u8 = null,
+    parse_error_position: Position = .{},
     /// The line of the token being parsed, for error messages.
     parse_line: usize = 1,
+    /// The position of the token being parsed, for error messages.
+    parse_position: Position = .{},
+    /// The source being parsed.
+    parse_source: []const u8 = "",
 
     pub fn init(allocator: Allocator) Template {
         return .{
@@ -354,17 +367,26 @@ pub const Template = struct {
     pub fn parse(self: *Template, source: []const u8) !void {
         const arena = self.parse_arena.allocator();
         self.parse_error = null;
+        self.parse_error_message = null;
+        self.parse_error_position = .{};
         self.parse_line = 1;
+        self.parse_position = .{};
+        self.parse_source = source;
 
         const saved_state = parser_mod.state;
         defer parser_mod.state = saved_state;
         parser_mod.state = .{ .strict = self.strict };
 
         // Tokenize the source
-        var tokenizer = Tokenizer.init(arena, source) catch |err| switch (err) {
-            error.UnterminatedVariable => return self.syntaxError(null, "Variable '{{{{' was not properly terminated with regexp: /\\}}\\}}/", .{}),
-            error.UnterminatedTag => return self.syntaxError(null, "Tag '{{%' was not properly terminated with regexp: /\\%\\}}/", .{}),
-            else => return err,
+        var error_offset: usize = 0;
+        var tokenizer = Tokenizer.initReportingError(arena, source, &error_offset) catch |err| {
+            self.parse_position = positionOf(source, error_offset);
+            self.parse_line = self.parse_position.line;
+            switch (err) {
+                error.UnterminatedVariable => return self.syntaxError(null, "Variable '{{{{' was not properly terminated with regexp: /\\}}\\}}/", .{}),
+                error.UnterminatedTag => return self.syntaxError(null, "Tag '{{%' was not properly terminated with regexp: /\\%\\}}/", .{}),
+                else => return err,
+            }
         };
         defer tokenizer.deinit();
 
@@ -382,6 +404,8 @@ pub const Template = struct {
     fn syntaxError(self: *Template, markup: ?[]const u8, comptime fmt: []const u8, args: anytype) ParseError {
         const arena = self.parse_arena.allocator();
         const msg = try std.fmt.allocPrint(arena, fmt, args);
+        self.parse_error_message = if (markup) |m| try std.fmt.allocPrint(arena, "{s} in \"{s}\"", .{ msg, m }) else msg;
+        self.parse_error_position = if (self.parse_position.line == self.parse_line) self.parse_position else .{ .line = @intCast(self.parse_line) };
         self.parse_error = if (markup) |m|
             try std.fmt.allocPrint(arena, "Liquid syntax error (line {d}): {s} in \"{s}\"", .{ self.parse_line, msg, m })
         else
@@ -464,9 +488,11 @@ pub const Template = struct {
                 },
                 .variable_start => {
                     self.parse_line = token.line;
+                    self.parse_position = self.tokenPosition(token);
                     parser_mod.state.message = null;
                     var variable = self.parseVariable(arena, token.content) catch |err| return self.wrapParseError(err, token);
                     variable.line = @intCast(token.line);
+                    variable.column = self.parse_position.column;
                     try nodes.append(arena, Node{ .variable = variable });
 
                     index.* += 1;
@@ -488,11 +514,13 @@ pub const Template = struct {
 
                     // Parse the tag (might be a block tag)
                     self.parse_line = token.line;
+                    const position = self.tokenPosition(token);
+                    self.parse_position = position;
                     parser_mod.state.message = null;
                     const parsed_tag = self.parseTag(arena, tokens, index) catch |err| return self.wrapParseError(err, token);
                     if (parsed_tag) |parsed| {
                         var node = parsed;
-                        setLine(&node, @intCast(token.line));
+                        setPosition(&node, .{ .line = @intCast(token.line), .column = if (position.line == token.line) position.column else 0 });
                         try nodes.append(arena, node);
                     }
                 },
@@ -671,7 +699,11 @@ pub const Template = struct {
         while (lines.next()) |raw_line| : (line_number += 1) {
             const line = std.mem.trim(u8, raw_line, " \t\r");
             if (line.len == 0 or line[0] == '#') continue;
-            try line_tokens.append(arena, Token.init(.tag_start, line, 0, line_number));
+            // The line's offset in the source, for error positions.
+            const base = @intFromPtr(self.parse_source.ptr);
+            const at = @intFromPtr(line.ptr);
+            const offset = if (at >= base and at <= base + self.parse_source.len) at - base else liquid_token.pos;
+            try line_tokens.append(arena, Token.init(.tag_start, line, offset, line_number));
         }
         var line_index: usize = 0;
         return Node{ .block = try self.parseNodesUntil(arena, line_tokens.items, &line_index, null) };
@@ -890,34 +922,42 @@ pub const Template = struct {
         return Node{ .case_block = case_block };
     }
 
-    /// Record the source line on the nodes that can report render errors.
-    fn setLine(node: *Node, line: u32) void {
+    /// A position in a template's source. Both are 1-based; 0 when not known.
+    pub const Position = struct { line: u32 = 0, column: u32 = 0 };
+
+    /// Record the source position on the nodes that can report render errors.
+    fn setPosition(node: *Node, pos: Position) void {
         switch (node.*) {
-            .variable => |*n| n.line = line,
-            .if_block => |*n| n.line = line,
-            .unless_block => |*n| n.line = line,
-            .case_block => |*n| n.line = line,
-            .for_loop => |*n| n.line = line,
-            .tablerow => |*n| n.line = line,
-            .partial => |*n| n.line = line,
-            .cycle => |*n| n.line = line,
+            inline .variable, .assign, .if_block, .unless_block, .case_block, .for_loop, .tablerow, .partial, .cycle, .custom => |*n| {
+                n.line = pos.line;
+                n.column = pos.column;
+            },
             else => {},
         }
     }
 
-    /// The source line of a node (0 when not recorded).
-    fn nodeLine(node: Node) u32 {
+    /// The source position of a node (zeros when not recorded).
+    fn nodePosition(node: Node) Position {
         return switch (node) {
-            .variable => |n| n.line,
-            .if_block => |n| n.line,
-            .unless_block => |n| n.line,
-            .case_block => |n| n.line,
-            .for_loop => |n| n.line,
-            .tablerow => |n| n.line,
-            .partial => |n| n.line,
-            .cycle => |n| n.line,
-            else => 0,
+            inline .variable, .assign, .if_block, .unless_block, .case_block, .for_loop, .tablerow, .partial, .cycle, .custom => |n| .{ .line = n.line, .column = n.column },
+            else => .{},
         };
+    }
+
+    /// The position of byte `offset` in `source`: its line, and its column
+    /// counted in code points.
+    pub fn positionOf(source: []const u8, offset: usize) Position {
+        const end = @min(offset, source.len);
+        const line_start = if (std.mem.lastIndexOfScalar(u8, source[0..end], '\n')) |i| i + 1 else 0;
+        const prefix = source[line_start..end];
+        const column = std.unicode.utf8CountCodepoints(prefix) catch prefix.len;
+        return .{ .line = @intCast(std.mem.count(u8, source[0..end], "\n") + 1), .column = @intCast(column + 1) };
+    }
+
+    /// Where `token` starts in the source being parsed.
+    fn tokenPosition(self: *const Template, token: Token) Position {
+        if (token.pos <= self.parse_source.len) return positionOf(self.parse_source, token.pos);
+        return .{ .line = @intCast(token.line) };
     }
 
     /// Parse the markup of an `include` or `render` tag.
@@ -1402,6 +1442,8 @@ pub const Template = struct {
             if (self.parent) |parent| try template.inheritExtensions(parent);
             template.parse(source) catch |err| {
                 if (template.parse_error) |message| try ctx.setErrorDetail("{s}", .{message});
+                const pos = template.parse_error_position;
+                try ctx.setErrorPosition(name, pos.line, pos.column);
                 return err;
             };
 
@@ -1511,10 +1553,13 @@ pub const Template = struct {
         var inner = try ctx.isolated();
         defer inner.deinit();
         inner.template_name = partial.name.literal.string;
-        errdefer if (inner.takeErrorDetail()) |detail| {
-            if (ctx.error_detail.*) |old| ctx.allocator.free(old);
-            ctx.error_detail.* = detail;
-        };
+        errdefer {
+            if (inner.takeErrorDetail()) |detail| {
+                if (ctx.error_detail.*) |old| ctx.allocator.free(old);
+                ctx.error_detail.* = detail;
+            }
+            ctx.takeErrorPosition(&inner);
+        }
 
         if (forloop) |f| try inner.set("forloop", f);
         for (partial.attributes) |attr| try inner.set(attr.name, try ctx.evaluate(attr.value));
@@ -1539,12 +1584,17 @@ pub const Template = struct {
     ) anyerror!Interrupt {
         for (nodes) |node| {
             const interrupt = self.renderNode(arena, ctx, node, output) catch |err| blk: {
-                if (!ctx.inline_errors or err == error.OutOfMemory) return err;
+                if (err == error.OutOfMemory) return err;
+                if (!ctx.inline_errors) {
+                    const pos = nodePosition(node);
+                    try ctx.setErrorPosition(ctx.template_name, pos.line, pos.column);
+                    return err;
+                }
                 const detail = ctx.takeErrorDetail();
                 defer if (detail) |d| ctx.allocator.free(d);
                 // Blank tags (assign, capture, blocks of them) swallow their errors.
                 if (node == .variable or !isBlankNode(node)) {
-                    try writeInlineError(arena, output, ctx.template_name, nodeLine(node), detail orelse errorMessage(err));
+                    try writeInlineError(arena, output, ctx.template_name, nodePosition(node).line, detail orelse errorMessage(err));
                 }
                 break :blk .none;
             };
@@ -2790,4 +2840,52 @@ test "Template - custom tags in partials" {
     const output = try tmpl.render(testing.allocator, .{ .name = "z" });
     defer testing.allocator.free(output);
     try testing.expectEqualStrings("<p|z>", output);
+}
+
+fn expectParseErrorAt(source: []const u8, line: u32, column: u32, message: []const u8) !void {
+    var tmpl = Template.init(testing.allocator);
+    defer tmpl.deinit();
+    tmpl.strict = true;
+    try testing.expectError(TemplateError.SyntaxError, tmpl.parse(source));
+    try testing.expectEqual(Template.Position{ .line = line, .column = column }, tmpl.parse_error_position);
+    try testing.expectEqualStrings(message, tmpl.parse_error_message.?);
+}
+
+test "Template - syntax error positions" {
+    try expectParseErrorAt("ab\n  {% frob %}", 2, 3, "Unknown tag 'frob'");
+    try expectParseErrorAt("x {{ a | }}", 1, 3, "Expected id but found end_of_string in \"{{ a | }}\"");
+    try expectParseErrorAt("é {{ x", 1, 3, "Variable '{{' was not properly terminated with regexp: /\\}\\}/");
+    try expectParseErrorAt("{% liquid\n  assign x = 1\n  frob\n%}", 3, 3, "Unknown tag 'frob'");
+}
+
+/// Render `source` and expect it to fail at `line`:`column` (in `partial`,
+/// when given).
+fn expectRenderErrorAt(source: []const u8, partial: ?[]const u8, line: u32, column: u32) !void {
+    const MapFileSystem = @import("file_system.zig").MapFileSystem;
+    var partials = MapFileSystem.init(testing.allocator);
+    defer partials.deinit();
+    try partials.put("bad", "a\n {{ 1 | divided_by: 0 }}b");
+    try partials.put("broken", "a {% frob %}");
+
+    var tmpl = Template.init(testing.allocator);
+    defer tmpl.deinit();
+    tmpl.file_system = partials.fileSystem();
+    tmpl.strict = true;
+    try tmpl.parse(source);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var ctx = try Context.init(arena.allocator());
+    if (tmpl.renderWithContext(arena.allocator(), &ctx)) |_| return error.TestExpectedError else |_| {}
+    try testing.expectEqual(line, ctx.error_line);
+    try testing.expectEqual(column, ctx.error_column);
+    if (partial) |p| try testing.expectEqualStrings(p, ctx.error_template.?) else try testing.expect(ctx.error_template == null);
+}
+
+test "Template - render error positions" {
+    try expectRenderErrorAt("one\ntwo {{ 1 | divided_by: 0 }}", null, 2, 5);
+    // The innermost node wins.
+    try expectRenderErrorAt("{% for i in (1..2) %}\n  {% if true %}{{ i | divided_by: 0 }}{% endif %}{% endfor %}", null, 2, 16);
+    try expectRenderErrorAt("x {% render 'bad' %}", "bad", 2, 2);
+    try expectRenderErrorAt("x\n{% include 'bad' %}", "bad", 2, 2);
+    try expectRenderErrorAt("{% include 'broken' %}", "broken", 1, 3);
 }

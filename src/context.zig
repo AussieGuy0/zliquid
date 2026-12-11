@@ -49,6 +49,12 @@ pub const Context = struct {
     /// missing), allocated with `allocator`. Behind a pointer so evaluation
     /// through a `*const Context` can set it.
     error_detail: *?[]const u8,
+    /// Where the error that failed the render happened: the 1-based line and
+    /// column (0 when not known), and the partial it was in (null for the
+    /// main template; allocated with `allocator`).
+    error_line: u32 = 0,
+    error_column: u32 = 0,
+    error_template: ?[]const u8 = null,
 
     pub fn init(allocator: Allocator) !Context {
         var scopes = std.ArrayList(std.StringHashMap(Value)).empty;
@@ -94,6 +100,7 @@ pub const Context = struct {
         if (self.ifchanged) |last| self.allocator.free(last);
         if (self.error_detail.*) |detail| self.allocator.free(detail);
         self.allocator.destroy(self.error_detail);
+        if (self.error_template) |t| self.allocator.free(t);
     }
 
     /// A context for `{% render %}`: no variables, counters or render state
@@ -113,6 +120,29 @@ pub const Context = struct {
         const detail = try std.fmt.allocPrint(self.allocator, fmt, args);
         if (self.error_detail.*) |old| self.allocator.free(old);
         self.error_detail.* = detail;
+    }
+
+    /// Record where the error that is failing the render happened, unless a
+    /// position was already recorded (the innermost one wins).
+    pub fn setErrorPosition(self: *Context, template_name: ?[]const u8, line: u32, column: u32) !void {
+        if (self.error_line != 0 or line == 0) return;
+        self.error_template = if (template_name) |n| try self.allocator.dupe(u8, n) else null;
+        self.error_line = line;
+        self.error_column = column;
+    }
+
+    /// Move the error position recorded in `inner` (an isolated context) to
+    /// this one.
+    pub fn takeErrorPosition(self: *Context, inner: *Context) void {
+        defer inner.error_template = null;
+        if (self.error_line != 0 or inner.error_line == 0) {
+            if (inner.error_template) |t| inner.allocator.free(t);
+            return;
+        }
+        self.error_line = inner.error_line;
+        self.error_column = inner.error_column;
+        self.error_template = inner.error_template;
+        inner.error_line = 0;
     }
 
     /// Take the detailed message for the last error, if one was recorded.

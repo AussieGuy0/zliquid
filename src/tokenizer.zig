@@ -125,8 +125,17 @@ pub const Tokenizer = struct {
     line: usize,
     tokens: []Token,
     allocator: Allocator,
+    /// Where the unterminated tag or variable starts, after such an error.
+    error_offset: usize = 0,
 
     pub fn init(allocator: Allocator, source: []const u8) !Tokenizer {
+        var error_offset: usize = 0;
+        return initReportingError(allocator, source, &error_offset);
+    }
+
+    /// Like `init`; when a tag or variable is not terminated, `error_offset`
+    /// is set to where it starts.
+    pub fn initReportingError(allocator: Allocator, source: []const u8, error_offset: *usize) !Tokenizer {
         var tokenizer = Tokenizer{
             .source = source,
             .pos = 0,
@@ -135,7 +144,10 @@ pub const Tokenizer = struct {
             .allocator = allocator,
         };
 
-        try tokenizer.tokenize();
+        tokenizer.tokenize() catch |err| {
+            error_offset.* = tokenizer.error_offset;
+            return err;
+        };
         return tokenizer;
     }
 
@@ -328,6 +340,7 @@ pub const Tokenizer = struct {
         }
 
         if (content_end == null) {
+            self.error_offset = start_pos;
             return TokenizerError.UnterminatedVariable;
         }
 
@@ -377,6 +390,7 @@ pub const Tokenizer = struct {
         }
 
         if (content_end == null) {
+            self.error_offset = start_pos;
             return TokenizerError.UnterminatedTag;
         }
 

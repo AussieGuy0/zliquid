@@ -11,6 +11,8 @@ pub fn Unless(comptime NodeType: type) type {
         else_nodes: ?[]NodeType,
         /// Source line, for error messages.
         line: u32 = 0,
+        /// Source column (1-based; 0 when not known).
+        column: u32 = 0,
 
         const Self = @This();
 

@@ -16,6 +16,9 @@ pub const Assign = struct {
     variable_name: []const u8,
     expression: Expression,
     filters: []Filter,
+    /// Source position, for error messages (0 when not known).
+    line: u32 = 0,
+    column: u32 = 0,
 
     pub fn deinit(self: Assign, allocator: Allocator) void {
         allocator.free(self.variable_name);

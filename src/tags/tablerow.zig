@@ -15,6 +15,8 @@ pub fn TableRow(comptime NodeType: type) type {
         body_nodes: []NodeType,
         /// Source line, for error messages.
         line: u32 = 0,
+        /// Source column (1-based; 0 when not known).
+        column: u32 = 0,
 
         const Self = @This();
 

@@ -9,6 +9,8 @@ pub const Cycle = struct {
     values: []Expression,
     /// Source line, for error messages.
     line: u32 = 0,
+    /// Source column (1-based; 0 when not known).
+    column: u32 = 0,
 
     pub fn getGroup(self: Cycle) ?[]const u8 {
         return self.group;
